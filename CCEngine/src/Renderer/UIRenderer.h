@@ -30,7 +30,7 @@ namespace CCEngine
         static void DrawRect(const DirectX::XMFLOAT2& position, const DirectX::XMFLOAT2& size, const DirectX::XMFLOAT4& color, int entityID = -1);
 
         // 이미지 그리기
-        static void DrawImage(float x, float y, float width, float height, RendererHandle textureID, const DirectX::XMFLOAT4& tintColor = { 1.0f, 1.0f, 1.0f, 1.0f }, int entityID = -1);
+        static void DrawImage(float x, float y, float width, float height, RendererHandle textureID, const DirectX::XMFLOAT4& tintColor = { 1.0f, 1.0f, 1.0f, 1.0f }, int entityID = -1, bool flipV = false);
 
         // 텍스트 그리기
         static void DrawString(const std::string& text, Font* font, float x, float y, const DirectX::XMFLOAT4& color);

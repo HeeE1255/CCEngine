@@ -14,6 +14,7 @@ namespace CCEngine
             ImageWidget(const std::string& name = "ImageWidget", RendererHandle textureID = nullptr);
 
             virtual void OnRender() override;
+            void SetFramebufferSource(bool enabled) { m_FramebufferSource = enabled; }
 
             void SetTexture(RendererHandle textureID) { m_TextureID = textureID; }
             RendererHandle GetTexture() const { return m_TextureID; }
@@ -23,6 +24,7 @@ namespace CCEngine
 
         private:
             RendererHandle m_TextureID = nullptr;
+            bool m_FramebufferSource = false;
 			std::function<void(float, float)> m_OnMouseDown;    
         };
 

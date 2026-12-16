@@ -22,6 +22,12 @@ namespace CCEngine
         static void Init();
         static void Shutdown();
 
+        static bool IsFramebufferYFlipped()
+        {
+            auto* api = CurrentAPI();
+            return api && api->IsYAxisFlipped();
+        }
+
         inline static void SetClearColor(float r, float g, float b, float a)
         {
             auto* api = CurrentAPI();

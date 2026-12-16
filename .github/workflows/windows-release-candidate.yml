@@ -3,43 +3,66 @@ name: Windows Release Candidate
 on:
   workflow_dispatch:
   push:
-    branches: [ main ]
+    branches: [ main, master, codex/alpha-ci-check ]
+
+permissions:
+  contents: read
 
 jobs:
   release-candidate:
     runs-on: windows-2022
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Check out Assimp 6.0.4
+        uses: actions/checkout@v4
+        with:
+          repository: assimp/assimp
+          ref: e0b52347c6e52de2827ec957a9ebf00ce3c54f79
+          path: _ci/assimp
+          persist-credentials: false
+
+      - name: Build native runtime from pinned source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # 기존 프로젝트와 패키저가 사용하는 이름으로 DLL과 import lib를 함께 생성한다.
+          cmake -S _ci/assimp -B _ci/build -G "Visual Studio 17 2022" -A x64 -DBUILD_SHARED_LIBS=ON -DASSIMP_BUILD_TESTS=OFF -DASSIMP_BUILD_ASSIMP_TOOLS=OFF -DASSIMP_BUILD_ZLIB=ON -DASSIMP_WARNINGS_AS_ERRORS=OFF -DLIBRARY_SUFFIX=-vc145-mt -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          if ($LASTEXITCODE) { throw 'Assimp configuration failed' }
+          cmake --build _ci/build --config Release --target assimp --parallel 4
+          if ($LASTEXITCODE) { throw 'Assimp build failed' }
+          $vendor = 'CCEngine/vendor/Assimp'
+          New-Item -ItemType Directory -Force "$vendor/bin" | Out-Null
+          Copy-Item _ci/build/bin/Release/*.dll "$vendor/bin/"
+          Copy-Item _ci/build/lib/Release/assimp-vc145-mt.lib "$vendor/lib/" -Force
+          Get-FileHash "$vendor/bin/assimp-vc145-mt.dll"
 
       - name: Build engine and release tools
         shell: pwsh
         run: ./tools/BuildEngine.ps1 -Configuration Release -Clean
 
-      - name: Build game release
+      - name: Build and verify AlphaMinimal (package only, no GPU verdict)
+        shell: pwsh
+        run: ./tools/BuildAlphaCandidate.ps1 -SkipPlayerFrame
+
+      - name: Record verified package and manifest digests
         shell: pwsh
         run: |
-          ./bin/Release-windows-x86_64/CCBuild.exe `
-            --project=./Sandbox `
-            --binaries=./bin/Release-windows-x86_64 `
-            --profile=BuildProfile.ccbuildprofile `
-            --output=./outputs/CIRelease
-          if ($LASTEXITCODE -ne 0) { throw "CCBuild failed: $LASTEXITCODE" }
-
-      - name: Verify release candidate
-        shell: pwsh
-        run: ./tools/VerifyReleaseCandidate.ps1 -BuildRoot ./outputs/CIRelease
-
-      - name: Create portable release
-        shell: pwsh
-        run: ./tools/New-ReleasePackage.ps1 -BuildRoot ./outputs/CIRelease -OutputDirectory ./outputs/packages
+          $root = 'outputs/Alpha/DirectX11'
+          $zip = Get-Item "$root/packages/*.zip" -ErrorAction Stop
+          $manifest = Get-FileHash "$root/Player/BuildManifest.json" -ErrorAction Stop
+          $unpacked = Get-FileHash "$root/이동 검증/Alpha Player/BuildManifest.json" -ErrorAction Stop
+          if ($manifest.Hash -ne $unpacked.Hash) { throw 'Packaged manifest mismatch' }
+          @("Commit $env:GITHUB_SHA", "ZIP $((Get-FileHash $zip.FullName).Hash)", "Manifest $($manifest.Hash)") |
+            Tee-Object -FilePath digests.txt | Add-Content $env:GITHUB_STEP_SUMMARY
 
       - uses: actions/upload-artifact@v4
         with:
-          name: CCEngine-windows-release-candidate
-          path: |
-            outputs/packages/*.zip
-            outputs/packages/*.sha256
-            outputs/CIRelease/BuildManifest.json
+          name: CCEngine-windows-verification
+          path: digests.txt
           if-no-files-found: error
           retention-days: 14

@@ -132,6 +132,7 @@ namespace CCEngine
 
 	void DX11Context::SwapBuffers(bool waitForVSync)
 	{
+        if (m_BackBufferSuspended) return;
 		// 메인 창은 v-sync로 기준 프레임을 잡고, 보조 창은 즉시 표시한다.
 		// 여러 OS 창이 모두 Present(1)을 쓰면 한 프레임 안에서 대기점이 여러 번 생긴다.
 		m_SwapChain->Present(waitForVSync ? 1 : 0, 0);
@@ -148,7 +149,9 @@ namespace CCEngine
 
     void DX11Context::ResizeBuffers(uint32_t width, uint32_t height)
     {
-        if (!m_SwapChain || width == 0 || height == 0)
+        // 최소화 시 DXGI는 이전 텍스처를 유지한다. 복원되기 전에는 이전 프레임을 노출하지 않는다.
+        m_BackBufferSuspended = width == 0 || height == 0;
+        if (!m_SwapChain || m_BackBufferSuspended)
             return;
 
         // 보조 창의 WM_SIZE가 다른 창/피킹 MRT의 출력 바인딩을 덮어쓰면 안 된다.
@@ -193,7 +196,7 @@ namespace CCEngine
 		rgbaPixels.clear();
 		width = 0;
 		height = 0;
-		if (!m_SwapChain || !GetDevice() || !GetDeviceContext())
+		if (m_BackBufferSuspended || !m_RenderTargetView || !m_SwapChain || !GetDevice() || !GetDeviceContext())
 			return false;
 
 		ID3D11Texture2D* backBuffer = nullptr;

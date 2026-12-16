@@ -44,6 +44,7 @@ namespace CCEngine
         HRESULT CreateBackBufferTargets();
         Microsoft::WRL::ComPtr<ID3D11DepthStencilView> m_BackDepth;
         HWND m_hWnd;
+        bool m_BackBufferSuspended = false;
 
         std::shared_ptr<DX11Device> m_Device;
         std::unique_ptr<DX11RendererAPI> m_Commands;

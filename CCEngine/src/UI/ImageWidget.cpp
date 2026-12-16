@@ -1,6 +1,7 @@
 #pragma once
 #include "ImageWidget.h"
 #include "Renderer/UIRenderer.h"
+#include "Renderer/RenderCommand.h"
 //#include "imgui.h"
 #include <iostream>
 
@@ -43,7 +44,8 @@ namespace CCEngine
                 m_CalculatedPos.y,
                 m_CalculatedSize.x,
                 m_CalculatedSize.y,
-                m_TextureID
+                m_TextureID, { 1, 1, 1, 1 }, -1,
+                m_FramebufferSource && RenderCommand::IsFramebufferYFlipped()
             );
 
             Widget::OnRender();

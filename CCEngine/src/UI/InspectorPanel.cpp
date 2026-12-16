@@ -1049,6 +1049,7 @@ namespace CCEngine
             EnsureMaterialPreviewResources();
             m_MaterialPreviewImage = new UI::ImageWidget("MaterialPreviewImage",
                 m_MaterialPreviewFramebuffer ? m_MaterialPreviewFramebuffer->GetColorAttachmentRendererID(0) : nullptr);
+            m_MaterialPreviewImage->SetFramebufferSource(true);
             m_MaterialPreviewImage->SetAnchorMin(0.0f, 0.0f);
             m_MaterialPreviewImage->SetAnchorMax(1.0f, 0.0f);
             AddChild(m_MaterialPreviewImage);
@@ -1404,6 +1405,7 @@ namespace CCEngine
                 EnsureMaterialPreviewResources();
                 m_MaterialPreviewImage = new UI::ImageWidget("ShaderPreviewImage",
                     m_MaterialPreviewFramebuffer ? m_MaterialPreviewFramebuffer->GetColorAttachmentRendererID(0) : nullptr);
+                m_MaterialPreviewImage->SetFramebufferSource(true);
                 m_MaterialPreviewImage->SetAnchorMin(0.0f, 0.0f);
                 m_MaterialPreviewImage->SetAnchorMax(1.0f, 0.0f);
                 AddChild(m_MaterialPreviewImage);

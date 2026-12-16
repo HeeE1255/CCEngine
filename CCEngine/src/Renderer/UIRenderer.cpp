@@ -144,7 +144,7 @@ namespace CCEngine
         DrawRectFilled(position.x, position.y, size.x, size.y, color, entityID);
     }
 
-    void UIRenderer::DrawImage(float x, float y, float width, float height, RendererHandle textureID, const DirectX::XMFLOAT4& tintColor, int entityID)
+    void UIRenderer::DrawImage(float x, float y, float width, float height, RendererHandle textureID, const DirectX::XMFLOAT4& tintColor, int entityID, bool flipV)
     {
         if (!textureID) return;
         float outX = x, outY = y, outW = width, outH = height;
@@ -169,6 +169,14 @@ namespace CCEngine
             uvS1 = 1.0f - ((x + width - newRight) / width);
             uvT1 = 1.0f - ((y + height - newBottom) / height);
             outX = newX; outY = newY;
+        }
+
+        // 창에 가려진 부분을 먼저 잘라낸 뒤 각 V 좌표를 반전한다.
+        // 양 끝을 맞바꾸면 위쪽만 가려졌을 때 아래쪽이 잘려 보인다.
+        if (flipV)
+        {
+            uvT0 = 1.0f - uvT0;
+            uvT1 = 1.0f - uvT1;
         }
 
         float centerX = outX + (outW * 0.5f);

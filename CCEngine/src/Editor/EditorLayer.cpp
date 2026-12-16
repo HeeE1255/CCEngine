@@ -6309,6 +6309,7 @@ namespace CCEngine {
                 if (showHiddenWindow(m_ViewportWindows)) return;
                 auto* sceneWindow = new UI::WindowPanel("SceneViewExtra", "Scene View");
                 auto* sceneImage = new UI::ImageWidget("SceneViewImageExtra", m_Framebuffer->GetColorAttachmentRendererID(0));
+                sceneImage->SetFramebufferSource(true);
                 sceneImage->SetAnchorMin(0.0f, 0.0f);
                 sceneImage->SetAnchorMax(1.0f, 1.0f);
                 sceneImage->SetOffsetMin(0.0f, 24.0f);
@@ -6324,6 +6325,7 @@ namespace CCEngine {
                 if (showHiddenWindow(m_GameWindows)) return;
                 auto* gameWindow = new UI::WindowPanel("GameViewExtra", "Game View");
                 auto* gameImage = new UI::ImageWidget("GameViewImageExtra", m_GameFramebuffer->GetColorAttachmentRendererID(0));
+                gameImage->SetFramebufferSource(true);
                 gameImage->SetOnMouseDown([this, gameImage](float, float)
                 {
                     UI::Widget::SetKeyboardFocus(gameImage);
@@ -7042,6 +7044,7 @@ namespace CCEngine {
 
         RendererHandle editorTex = m_Framebuffer->GetColorAttachmentRendererID(0);
         m_ViewportWidget = new UI::ImageWidget("ViewportWidget", editorTex);
+        m_ViewportWidget->SetFramebufferSource(true);
         m_ViewportWidget->SetAnchorMin(0.0f, 0.0f); m_ViewportWidget->SetAnchorMax(1.0f, 1.0f);
         m_ViewportWidget->SetOffsetMin(0.0f, 24.0f); m_ViewportWidget->SetOffsetMax(0.0f, 0.0f);
         m_ViewportWindow->AddChild(m_ViewportWidget);
@@ -7055,6 +7058,7 @@ namespace CCEngine {
 
         RendererHandle gameTex = m_GameFramebuffer->GetColorAttachmentRendererID(0);
         m_GameViewWidget = new UI::ImageWidget("GameViewWidget", gameTex);
+        m_GameViewWidget->SetFramebufferSource(true);
         m_GameViewWidget->SetOnMouseDown([this](float, float)
         {
             UI::Widget::SetKeyboardFocus(m_GameViewWidget);
