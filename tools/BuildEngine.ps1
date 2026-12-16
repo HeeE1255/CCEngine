@@ -35,13 +35,14 @@ function Find-MSBuild {
     $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
     $installations = @()
     if (Test-Path -LiteralPath $vswhere) {
-        $installations = & $vswhere -products * -requires Microsoft.Component.MSBuild -property installationPath
+        # 설치가 한 건이면 PowerShell은 문자열을 반환한다. 배열로 받아야 아래 경로가 이어 붙지 않는다.
+        $installations = @(& $vswhere -products * -requires Microsoft.Component.MSBuild -property installationPath)
     }
 
     # vswhere가 없는 개발 PC도 지원하되, x86 Host MSBuild로 조용히 후퇴하지 않는다.
     $installations += Get-ChildItem "$env:ProgramFiles\Microsoft Visual Studio" -Directory -ErrorAction SilentlyContinue |
         Sort-Object Name -Descending |
-        ForEach-Object { Join-Path $_.FullName "Community" }
+        ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Directory | Select-Object -ExpandProperty FullName }
 
     $candidates = @()
     foreach ($installation in $installations | Select-Object -Unique) {

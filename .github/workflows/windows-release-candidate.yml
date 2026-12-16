@@ -43,7 +43,17 @@ jobs:
 
       - name: Build engine and release tools
         shell: pwsh
-        run: ./tools/BuildEngine.ps1 -Configuration Release -Clean
+        env:
+          CL: /MP3
+        run: |
+          ./tools/BuildEngine.ps1 -Configuration Release -Clean
+          $toolchain = Get-Content local/build-reports/toolchain-Release.json -Raw | ConvertFrom-Json
+          $vs = Resolve-Path (Join-Path (Split-Path $toolchain.MSBuild) '../../../..')
+          $crt = Get-ChildItem "$vs/VC/Redist/MSVC" -Directory |
+            Where-Object { Test-Path "$($_.FullName)/x64/Microsoft.VC143.CRT/msvcp140.dll" } |
+            Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+          if (!$crt) { throw 'Missing Visual C++ x64 redistributable' }
+          "VCToolsRedistDir=$($crt.FullName)" >> $env:GITHUB_ENV
 
       - name: Build and verify AlphaMinimal (package only, no GPU verdict)
         shell: pwsh
