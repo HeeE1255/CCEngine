@@ -292,8 +292,7 @@ namespace CCEngine
 
     struct AudioComponent
     {
-        // 실제 소리 출력 장치는 후속 Audio Backend가 담당한다.
-        // 이 컴포넌트는 Unity AudioSource처럼 "어떤 클립을 어떤 볼륨/피치로 재생할지"라는 씬 데이터를 먼저 소유한다.
+        // 저장할 음원 설정과 실행 요청만 소유한다. 장치와 PCM 수명은 씬의 AudioRuntime이 관리한다.
         std::string AudioAssetGuid;
         std::string AudioPath;
         float Volume = 1.0f;
@@ -432,6 +431,17 @@ namespace CCEngine
             BlendTree Tree;
             ClipImportSettings ImportSettings;
             std::vector<PropertyTrack> PropertyTracks;
+
+            float PropertyDurationSeconds() const
+            {
+                // 짧은 트랙도 가장 긴 트랙과 같은 경계에서 반복해야 서로 어긋나지 않는다.
+                float duration = 1.0f;
+                for (const auto& track : PropertyTracks)
+                    for (const auto& key : track.Keys)
+                        if (key.TimeSeconds > duration)
+                            duration = key.TimeSeconds;
+                return duration;
+            }
             // 그래프 에디터에서 보이는 노드 위치다. 애니메이션 재생값과 분리해 UI 배치만 저장한다.
             DirectX::XMFLOAT2 GraphPosition = { 260.0f, 180.0f };
             // true면 클립에 없는 본/값을 원본 기본 포즈로 되돌린다.

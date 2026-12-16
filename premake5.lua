@@ -79,6 +79,8 @@ project "CCEngine"
         "CCEngine/src/**.cpp",
 	"CCEngine/vendor/stb_truetype/**.h",
         "CCEngine/vendor/stb_truetype/**.cpp",
+        "CCEngine/vendor/libccd/src/**.h",
+        "CCEngine/vendor/libccd/src/*.c",
     }
 
     includedirs {
@@ -86,6 +88,7 @@ project "CCEngine"
         "CCEngine/vendor/spdlog/include",
         "CCEngine/vendor/box2d/include",
         "CCEngine/vendor/Assimp/include",
+        "CCEngine/vendor/libccd/src",
 	"CCEngine/vendor/stb_truetype"
     }
 
@@ -108,8 +111,15 @@ project "CCEngine"
     end
 
     postbuildcommands {
-	("{COPY} %{prj.location}/vendor/Assimp/bin/*.dll %{cfg.targetdir}")
+	("{COPY} %{prj.location}/vendor/Assimp/bin/*.dll %{cfg.targetdir}"),
+        '{MKDIR} "%{cfg.targetdir}/licenses/libccd"',
+        '{COPYFILE} "%{prj.location}/vendor/libccd/BSD-LICENSE" "%{cfg.targetdir}/licenses/libccd/BSD-LICENSE"'
     }
+
+    filter "files:CCEngine/vendor/libccd/src/*.c"
+        compileas "C"
+        flags { "NoPCH" }
+    filter {}
 
     filter "configurations:Debug"
         defines { "CC_DEBUG" } 

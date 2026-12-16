@@ -42,6 +42,8 @@
 #include <chrono>
 
 namespace CCEngine {
+    struct ExtractedImageAuditSnapshot;
+    struct ImageAuditLease;
 
     class CC_API EditorLayer : public Layer
     {
@@ -96,10 +98,16 @@ namespace CCEngine {
         void ClearMissingInspectorAssetSelections();
         void ApplyMaterialAssetPreview(const std::filesystem::path& materialPath, const MaterialAsset& material);
         void RefreshMaterialAssetReferences(const std::filesystem::path& materialPath, const MaterialAsset* prepared = nullptr);
+        bool ApplyMaterialBindingToScenes(const AssetUndoManager::MaterialBindingChange& change, bool undo);
         bool RefreshReimportedMaterials(const std::vector<std::string>& paths,
             const std::vector<TextureReloadRequest>& directTextures = {},
             std::vector<std::shared_ptr<Texture2D>>* preparedDirectTextures = nullptr);
         bool RefreshChangedTextures(const std::vector<std::filesystem::path>& paths);
+        std::vector<std::string> AuditExtractedImages(const std::filesystem::path& model, const std::filesystem::path& root, bool recheck,
+            std::shared_ptr<ImageAuditLease>* lease = nullptr);
+        std::vector<std::string> CleanupExtractedImages(const std::filesystem::path& model, const std::filesystem::path& root);
+        std::shared_ptr<ExtractedImageAuditSnapshot> m_ExtractedImageAuditBaseline;
+        uint64_t m_ScriptReferenceProvider = 0;
         Entity PickSceneEntityAt(float mouseX, float mouseY) const;
         void ShowObjectContextMenu(float x, float y, bool allowDelete);
         void ShowMeshObjectSubmenu();
@@ -111,6 +119,8 @@ namespace CCEngine {
         void DeleteSelectedObject();
         void DuplicateSelectedObject();
         void HandleShortcuts();
+        bool CommitPendingScriptFields();
+        void UpdateGameKeyboardTarget();
         bool HandleGlobalKeyPressed(KeyPressedEvent& e);
         void ConfigureUndoManager();
         UI::AssetBrowserPanel* FindAssetBrowserAt(float mouseX, float mouseY) const;

@@ -1,0 +1,9 @@
+Unmodified upstream sources, pinned for reproducible builds.
+miniaudio.h: miniaudio 0.11.23
+https://github.com/mackron/miniaudio/tree/f40cf03f80cdb7e741d43e53b7e706e8c1394bcf
+License: LICENSE.miniaudio (public domain / MIT-0).
+stb_vorbis.inc: upstream stb_vorbis.c, renamed to avoid separate compilation.
+https://github.com/nothings/stb/tree/6b5799bae8a1fe3792691ef4b72ae26434c3e799
+License: LICENSE.stb (public domain / MIT).
+CCEngine uses the public-domain option for both dependencies.
+Only decoding is enabled. XAudio2 remains the device backend.

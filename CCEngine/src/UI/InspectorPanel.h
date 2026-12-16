@@ -38,6 +38,23 @@ namespace CCEngine
             bool ClearSelectedAssetIfMissing();
             void RequestRebuild() { m_NeedsRebuild = true; }
             bool HasPendingMaterialEdits() const { return m_MaterialSavePending; }
+            std::vector<std::string> GetMaterialAuditDocuments() const
+            {
+                std::vector<std::string> documents;
+                size_t bytes = 0;
+                const auto append = [&](const MaterialAsset& material)
+                {
+                    auto text = material.ToJson().dump();
+                    bytes += text.size();
+                    if (bytes > 32u * 1024u * 1024u) throw std::runtime_error("Inspector history audit budget exceeded");
+                    documents.push_back(std::move(text));
+                };
+                append(m_SelectedMaterial);
+                if (m_HasMaterialUndoBaseline) append(m_MaterialUndoBaseline);
+                for (const auto& record : m_MaterialUndoStack) { append(record.Before); append(record.After); }
+                for (const auto& record : m_MaterialRedoStack) { append(record.Before); append(record.After); }
+                return documents;
+            }
             void NotifyMaterialReimported(const std::filesystem::path& path);
             void SetAssetChangedCallback(std::function<void(const std::filesystem::path&, const std::string&)> callback)
             {

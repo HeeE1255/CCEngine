@@ -67,9 +67,11 @@ namespace CCEngine
             => new(value.X * scalar, value.Y * scalar, value.Z * scalar);
     }
 
+    public enum IKGoal { LeftHand = 0, RightHand = 1, LeftFoot = 2, RightFoot = 3 }
+
     public abstract class GameScript
     {
-        internal uint EntityID { get; set; }
+        internal uint EntityID { get; set; } = uint.MaxValue;
 
         public Vector3 Translation
         {
@@ -78,6 +80,14 @@ namespace CCEngine
         }
 
         public void Log(string message) => Debug.Log(message);
+
+        // 위치는 월드 좌표가 아니라 모델 로컬 좌표다. OnAnimatorIK 안에서 현재 레이어 목표만 지정한다.
+        protected void SetIKPosition(IKGoal goal, Vector3 modelPosition, float weight = 1.0f)
+            => Internal.NativeApi.SetIKPosition(EntityID, goal, modelPosition, weight);
+
+        // 오일러 각도가 아닌 모델 기준 쿼터니언이다. 위치 목표와 독립된 가중치를 사용한다.
+        protected void SetIKRotation(IKGoal goal, System.Numerics.Quaternion modelRotation, float weight = 1.0f)
+            => Internal.NativeApi.SetIKRotation(EntityID, goal, modelRotation, weight);
 
         protected virtual void Awake() => OnCreate();
         protected virtual void OnEnable() { }
@@ -102,6 +112,7 @@ namespace CCEngine
         protected virtual void OnTriggerStay3D(uint otherEntityID) { }
         protected virtual void OnTriggerExit3D(uint otherEntityID) { }
         protected virtual void OnAnimationEvent(string eventName, string argument) { }
+        protected virtual void OnAnimatorIK(int layerIndex) { }
 
         internal void InvokeAwake() => Awake();
         internal void InvokeOnEnable() => OnEnable();
@@ -111,6 +122,7 @@ namespace CCEngine
         internal void InvokeLateUpdate(float deltaTime) => LateUpdate(deltaTime);
         internal void InvokeOnDisable() => OnDisable();
         internal void InvokeDestroy() => OnDestroy();
+        internal void InvokeAnimatorIK(int layerIndex) => OnAnimatorIK(layerIndex);
         internal void InvokePhysicsEvent(int eventType, uint otherEntityID)
         {
             // 네이티브 물리 큐가 전달한 이벤트 번호를 사용자 스크립트의 가상 메서드로 바꿔 호출한다.
@@ -138,7 +150,25 @@ namespace CCEngine
         }
     }
 
-    // 사용자 스크립트가 에디터 Console에 직접 메시지를 남길 때 쓰는 진입점이다.
+    public enum KeyCode
+    {
+        Backspace = 8, Tab = 9, Return = 13, Shift = 16, Control = 17, Alt = 18,
+        Escape = 27, Space = 32, PageUp = 33, PageDown = 34, End = 35, Home = 36,
+        LeftArrow = 37, UpArrow = 38, RightArrow = 39, DownArrow = 40, Insert = 45, Delete = 46,
+        Alpha0 = 48, Alpha1, Alpha2, Alpha3, Alpha4, Alpha5, Alpha6, Alpha7, Alpha8, Alpha9,
+        A = 65, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
+        F1 = 112, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12
+    }
+
+    public static class Input
+    {
+        // Down/Up은 렌더 프레임 기준이다. 같은 프레임의 여러 스크립트에서 읽어도 소모되지 않는다.
+        // 포커스를 잃으면 Held가 해제되고 Up이 한 프레임 전달된다.
+        public static bool GetKey(KeyCode key) => Internal.NativeApi.ReadKey(key, 0);
+        public static bool GetKeyDown(KeyCode key) => Internal.NativeApi.ReadKey(key, 1);
+        public static bool GetKeyUp(KeyCode key) => Internal.NativeApi.ReadKey(key, 2);
+    }
+
     // 엔진 내부 로그와 구분하기 위해 네이티브 쪽에서 [C#] 접두어를 붙인다.
     public static class Debug
     {
@@ -162,6 +192,29 @@ namespace CCEngine.Internal
         private static delegate* unmanaged[Cdecl]<uint, float*, float*, float*, int> s_GetTranslation;
         private static delegate* unmanaged[Cdecl]<uint, float, float, float, void> s_SetTranslation;
         private static delegate* unmanaged[Cdecl]<byte*, int, void> s_Log;
+        private static delegate* unmanaged[Cdecl]<int, int, int> s_ReadKey;
+        private static delegate* unmanaged[Cdecl]<uint, int, float, float, float, float, int> s_SetIKPosition;
+        private static delegate* unmanaged[Cdecl]<uint, int, float, float, float, float, float, int> s_SetIKRotation;
+        internal static void BindIKRotation(nint callback)
+            => s_SetIKRotation = (delegate* unmanaged[Cdecl]<uint, int, float, float, float, float, float, int>)callback;
+        internal static void SetIKRotation(uint owner, CCEngine.IKGoal goal, System.Numerics.Quaternion rotation, float weight)
+        {
+            if (s_SetIKRotation == null || s_SetIKRotation(owner, (int)goal, rotation.X, rotation.Y, rotation.Z, rotation.W, weight) == 0)
+                throw new InvalidOperationException("SetIKRotation requires OnAnimatorIK on the owning script thread, a valid goal, nonzero finite quaternion and finite weight.");
+        }
+        internal static void BindIK(nint callback)
+            => s_SetIKPosition = (delegate* unmanaged[Cdecl]<uint, int, float, float, float, float, int>)callback;
+        internal static void SetIKPosition(uint owner, CCEngine.IKGoal goal, CCEngine.Vector3 position, float weight)
+        {
+            if (s_SetIKPosition == null || s_SetIKPosition(owner, (int)goal, position.X, position.Y, position.Z, weight) == 0)
+                throw new InvalidOperationException("SetIKPosition requires OnAnimatorIK on the owning script thread, a valid goal and finite model-space coordinates/weight.");
+        }
+
+        internal static void BindKeyboard(nint readKey)
+            => s_ReadKey = (delegate* unmanaged[Cdecl]<int, int, int>)readKey;
+
+        internal static bool ReadKey(CCEngine.KeyCode key, int query)
+            => s_ReadKey != null && s_ReadKey((int)key, query) != 0;
 
         internal static void Bind(nint getTranslation, nint setTranslation, nint log)
         {
@@ -173,12 +226,20 @@ namespace CCEngine.Internal
         internal static CCEngine.Vector3 GetTranslation(uint entityID)
         {
             float x = 0, y = 0, z = 0;
-            s_GetTranslation(entityID, &x, &y, &z);
+            if (s_GetTranslation == null || s_GetTranslation(entityID, &x, &y, &z) == 0)
+                throw new InvalidOperationException($"Translation target is unavailable (entity {entityID}). Use Transform access after Awake, not in the constructor.");
             return new CCEngine.Vector3(x, y, z);
         }
 
         internal static void SetTranslation(uint entityID, CCEngine.Vector3 value)
-            => s_SetTranslation(entityID, value.X, value.Y, value.Z);
+        {
+            if (!float.IsFinite(value.X) || !float.IsFinite(value.Y) || !float.IsFinite(value.Z))
+                throw new ArgumentOutOfRangeException(nameof(value), "Translation must contain finite coordinates.");
+            GetTranslation(entityID);
+            if (s_SetTranslation == null)
+                throw new InvalidOperationException("Translation native binding is unavailable.");
+            s_SetTranslation(entityID, value.X, value.Y, value.Z);
+        }
 
         internal static void Log(string message, NativeLogLevel level = NativeLogLevel.Info)
         {
@@ -209,6 +270,8 @@ namespace CCEngine.Internal
         private sealed class ScriptInstanceState
         {
             internal CCEngine.GameScript Instance;
+            internal bool Faulted;
+            internal bool DestroyCalled;
 
             internal ScriptInstanceState(CCEngine.GameScript instance)
             {
@@ -219,6 +282,21 @@ namespace CCEngine.Internal
         private static readonly Dictionary<uint, ScriptInstanceState> s_Instances = new();
         private static GameAssemblyLoadContext? s_LoadContext;
         private static Assembly? s_GameAssembly;
+
+        private static void ReportFault(uint entityID, ScriptInstanceState state, string callback, Exception exception)
+        {
+            // 실패한 스크립트만 중지한다. 다른 오브젝트의 Update까지 멈추거나 같은 오류를 매 프레임 쌓지 않는다.
+            state.Faulted = true;
+            NativeApi.Log($"{state.Instance.GetType().FullName} (entity {entityID}, {callback}) suspended until Play restarts: {exception}", NativeLogLevel.Error);
+        }
+
+        // 기존 초기화 함수의 인자를 바꾸지 않고 버전이 명시된 진입점으로 ABI 불일치를 검출한다.
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        public static int BindKeyboardInputV1(nint readKey)
+        {
+            NativeApi.BindKeyboard(readKey);
+            return readKey != 0 ? 1 : 0;
+        }
 
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static int Initialize(nint getTranslation, nint setTranslation, nint log, nint assemblyPath)
@@ -251,7 +329,7 @@ namespace CCEngine.Internal
                 Type? type = s_GameAssembly?.GetType(name ?? string.Empty, throwOnError: false);
                 if (type == null || type.IsAbstract || !typeof(CCEngine.GameScript).IsAssignableFrom(type))
                 {
-                    NativeApi.Log($"Script class not found: {name}");
+                    NativeApi.Log($"Script class not found (entity {entityID}): {name}", NativeLogLevel.Error);
                     if (s_GameAssembly != null)
                     {
                         foreach (Type availableType in s_GameAssembly.GetTypes())
@@ -264,13 +342,15 @@ namespace CCEngine.Internal
                     return -1;
 
                 instance.EntityID = entityID;
-                s_Instances[entityID] = new ScriptInstanceState(instance);
                 ApplyFieldOverrides(instance, overridesJson);
+                // 필드 복원이 실패한 인스턴스는 실행 테이블에 등록하지 않는다.
+                // 그렇지 않으면 생성 실패로 반환한 객체가 종료 콜백을 받거나 다음 시도에 남는다.
+                s_Instances[entityID] = new ScriptInstanceState(instance);
                 return 0;
             }
             catch (Exception exception)
             {
-                NativeApi.Log(exception.ToString());
+                NativeApi.Log($"CreateInstance failed (entity {entityID}): {exception}", NativeLogLevel.Error);
                 return -1;
             }
         }
@@ -289,6 +369,11 @@ namespace CCEngine.Internal
             if (!s_Instances.TryGetValue(entityID, out ScriptInstanceState? state))
                 return;
 
+            if (state.DestroyCalled || (state.Faulted && eventType != 6 && eventType != 7))
+                return;
+            if (eventType == 7)
+                state.DestroyCalled = true;
+
             try
             {
                 // 네이티브 쪽이 라이프사이클 순서를 관리한다.
@@ -305,7 +390,16 @@ namespace CCEngine.Internal
                     case 7: state.Instance.InvokeDestroy(); break;
                 }
             }
-            catch (Exception exception) { NativeApi.Log(exception.ToString()); }
+            catch (Exception exception)
+            {
+                string callback = eventType switch
+                {
+                    0 => "Awake", 1 => "OnEnable", 2 => "Start", 3 => "FixedUpdate",
+                    4 => "Update", 5 => "LateUpdate", 6 => "OnDisable", 7 => "OnDestroy",
+                    _ => $"Lifecycle {eventType}"
+                };
+                ReportFault(entityID, state, callback, exception);
+            }
         }
 
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
@@ -313,15 +407,19 @@ namespace CCEngine.Internal
         {
             if (!s_Instances.TryGetValue(entityID, out ScriptInstanceState? state))
                 return;
+            if (state.Faulted || state.DestroyCalled)
+                return;
 
             try { state.Instance.InvokePhysicsEvent(eventType, otherEntityID); }
-            catch (Exception exception) { NativeApi.Log(exception.ToString()); }
+            catch (Exception exception) { ReportFault(entityID, state, $"Physics {eventType}, other {otherEntityID}", exception); }
         }
 
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static void InvokeAnimationEventInstance(uint entityID, nint functionName, nint stringArgument)
         {
             if (!s_Instances.TryGetValue(entityID, out ScriptInstanceState? state))
+                return;
+            if (state.Faulted || state.DestroyCalled)
                 return;
 
             try
@@ -330,7 +428,30 @@ namespace CCEngine.Internal
                 string argument = Marshal.PtrToStringUTF8(stringArgument) ?? string.Empty;
                 InvokeNamedAnimationEvent(state.Instance, eventName, argument);
             }
-            catch (Exception exception) { NativeApi.Log(exception.ToString()); }
+            catch (Exception exception) { ReportFault(entityID, state, "AnimationEvent", exception); }
+        }
+
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        public static int InvokeAnimatorIKV1(uint entityID, int layerIndex)
+        {
+            if (!s_Instances.TryGetValue(entityID, out ScriptInstanceState? state) || state.Faulted || state.DestroyCalled)
+                return 0;
+            try { state.Instance.InvokeAnimatorIK(layerIndex); return 1; }
+            catch (Exception exception) { ReportFault(entityID, state, $"OnAnimatorIK layer {layerIndex}", exception); return -1; }
+        }
+
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        public static int BindIKPositionV1(nint callback)
+        {
+            NativeApi.BindIK(callback);
+            return callback != 0 ? 1 : 0;
+        }
+
+        [UnmanagedCallersOnly]
+        public static int BindIKRotationV1(nint callback)
+        {
+            NativeApi.BindIKRotation(callback);
+            return callback != 0 ? 1 : 0;
         }
 
         private static void InvokeNamedAnimationEvent(CCEngine.GameScript instance, string eventName, string argument)
@@ -366,18 +487,23 @@ namespace CCEngine.Internal
         {
             if (!s_Instances.TryGetValue(entityID, out ScriptInstanceState? state))
                 return;
+            if (state.Faulted || state.DestroyCalled)
+                return;
 
             try { state.Instance.InvokeUpdate(deltaTime); }
-            catch (Exception exception) { NativeApi.Log(exception.ToString()); }
+            catch (Exception exception) { ReportFault(entityID, state, "Update", exception); }
         }
 
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
         public static void Shutdown()
         {
-            foreach (ScriptInstanceState state in s_Instances.Values)
+            foreach (var entry in s_Instances)
             {
+                ScriptInstanceState state = entry.Value;
+                if (state.DestroyCalled) continue;
+                state.DestroyCalled = true;
                 try { state.Instance.InvokeDestroy(); }
-                catch (Exception exception) { NativeApi.Log(exception.ToString()); }
+                catch (Exception exception) { ReportFault(entry.Key, state, "OnDestroy", exception); }
             }
             s_Instances.Clear();
             s_GameAssembly = null;
@@ -385,7 +511,38 @@ namespace CCEngine.Internal
             s_LoadContext = null;
         }
 
-        private static void ApplyFieldOverrides(CCEngine.GameScript instance, string? json)
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+        public static int SetInstanceFieldV1(uint entityID, nint className, nint fieldJson)
+        {
+            try
+            {
+                if (!s_Instances.TryGetValue(entityID, out ScriptInstanceState? state) || state.DestroyCalled || state.Faulted)
+                    throw new InvalidOperationException("Script instance is missing or suspended. Restart Play after fixing the error.");
+                if (state.Instance.GetType().FullName != Marshal.PtrToStringUTF8(className))
+                    throw new InvalidOperationException("The attached script type differs from the running instance. Restart Play.");
+                string? json = Marshal.PtrToStringUTF8(fieldJson);
+                using JsonDocument document = JsonDocument.Parse(json ?? "");
+                if (document.RootElement.ValueKind != JsonValueKind.Object)
+                    throw new ArgumentException("Expected a single field object.");
+                var properties = document.RootElement.EnumerateObject();
+                if (!properties.MoveNext()) throw new ArgumentException("Missing field.");
+                JsonProperty property = properties.Current;
+                if (properties.MoveNext()) throw new ArgumentException("Only one field may be edited at a time.");
+                FieldInfo? field = state.Instance.GetType().GetField(property.Name, BindingFlags.Instance | BindingFlags.Public);
+                if (field == null || field.IsInitOnly || field.IsLiteral || field.IsDefined(typeof(CCEngine.ReadOnlyAttribute)))
+                    throw new InvalidOperationException($"Field {property.Name} is missing or read-only.");
+                ApplyFieldOverrides(state.Instance, json, strict: true);
+                return 0;
+            }
+            catch (Exception exception)
+            {
+                // 사용자 입력 실패는 실행 오류가 아니다. 기존 인스턴스를 중지하거나 생명주기를 다시 호출하지 않는다.
+                NativeApi.Log($"Field edit rejected (entity {entityID}): {exception}", NativeLogLevel.Error);
+                return -1;
+            }
+        }
+
+        private static void ApplyFieldOverrides(CCEngine.GameScript instance, string? json, bool strict = false)
         {
             if (string.IsNullOrWhiteSpace(json))
                 return;
@@ -399,11 +556,17 @@ namespace CCEngine.Internal
             {
                 FieldInfo? field = type.GetField(property.Name, BindingFlags.Instance | BindingFlags.Public);
                 if (field == null || field.IsInitOnly || field.IsLiteral)
+                {
+                    if (strict) throw new InvalidOperationException($"Cannot edit field {property.Name}.");
                     continue;
+                }
 
                 // 저장 파일에는 문자열로 보관하지만 실제 스크립트에는 필드 타입에 맞춰 다시 넣는다.
                 if (field.FieldType == typeof(float) && property.Value.TryGetSingle(out float floatValue))
+                {
+                    if (!float.IsFinite(floatValue)) throw new ArgumentOutOfRangeException(property.Name);
                     field.SetValue(instance, floatValue);
+                }
                 else if (field.FieldType == typeof(int) && property.Value.TryGetInt32(out int intValue))
                     field.SetValue(instance, intValue);
                 else if (field.FieldType == typeof(bool) && property.Value.ValueKind is JsonValueKind.True or JsonValueKind.False)
@@ -415,8 +578,12 @@ namespace CCEngine.Internal
                     float x = property.Value.TryGetProperty("X", out JsonElement xElement) && xElement.TryGetSingle(out float xv) ? xv : 0.0f;
                     float y = property.Value.TryGetProperty("Y", out JsonElement yElement) && yElement.TryGetSingle(out float yv) ? yv : 0.0f;
                     float z = property.Value.TryGetProperty("Z", out JsonElement zElement) && zElement.TryGetSingle(out float zv) ? zv : 0.0f;
+                    if (!float.IsFinite(x) || !float.IsFinite(y) || !float.IsFinite(z))
+                        throw new ArgumentOutOfRangeException(property.Name);
                     field.SetValue(instance, new CCEngine.Vector3(x, y, z));
                 }
+                else if (strict)
+                    throw new InvalidOperationException($"Unsupported value for field {property.Name}.");
             }
         }
     }

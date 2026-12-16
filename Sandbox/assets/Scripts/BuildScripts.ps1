@@ -4,15 +4,24 @@ $scriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $buildRoot = Join-Path $scriptRoot "Build"
 $coreSource = Join-Path $scriptRoot "ScriptCore\ScriptCore.cs"
 $gameSources = Get-ChildItem (Join-Path $scriptRoot "Game") -Filter *.cs -Recurse | Sort-Object FullName
-$csc = "C:\Program Files\Microsoft Visual Studio\2022\Community\MSBuild\Current\Bin\Roslyn\csc.exe"
-$dotnet = "C:\Program Files\dotnet\dotnet.exe"
-$runtimeRoot = "C:\Program Files\dotnet\shared\Microsoft.NETCore.App"
-
-if (-not (Test-Path $csc)) {
-    throw "Visual Studio C# compiler was not found."
+$vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+$csc = $env:CC_CSC_PATH
+if (-not $csc -and (Test-Path -LiteralPath $vswhere)) {
+    $csc = & $vswhere -latest -products '*' -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\Roslyn\csc.exe' |
+        Select-Object -First 1
 }
-if (-not (Test-Path $dotnet)) {
-    throw ".NET host was not found."
+$dotnet = $env:CC_DOTNET_PATH
+if (-not $dotnet) {
+    $hostCommand = Get-Command dotnet.exe -ErrorAction SilentlyContinue
+    if ($hostCommand) { $dotnet = $hostCommand.Source }
+}
+if (-not $dotnet -or -not (Test-Path -LiteralPath $dotnet -PathType Leaf)) {
+    throw ".NET host was not found. Install .NET 8 x64 or set CC_DOTNET_PATH to dotnet.exe."
+}
+$runtimeRoot = Join-Path (Split-Path -Parent $dotnet) "shared\Microsoft.NETCore.App"
+
+if (-not $csc -or -not (Test-Path -LiteralPath $csc -PathType Leaf)) {
+    throw "C# compiler was not found. Install Visual Studio/MSBuild with Roslyn or set CC_CSC_PATH to csc.exe."
 }
 
 $supportedRuntimeMajor = 8
@@ -171,6 +180,11 @@ File.WriteAllText(outputPath, JsonSerializer.Serialize(new { Classes = classes }
   }
 }
 "@ | Set-Content -LiteralPath $manifestRuntimeConfig -Encoding UTF8
+
+# 에디터를 한 번 실행해야 생기는 파일에 의존하면 깨끗한 프로젝트의 배포 빌드가 실패한다.
+# 도구와 Player가 같은 .NET 참조 버전을 사용하도록 이번 컴파일에서 런타임 설정도 생성한다.
+$coreRuntimeConfig = Join-Path $buildRoot "CCEngine.ScriptCore.runtimeconfig.json"
+Copy-Item -LiteralPath $manifestRuntimeConfig -Destination $coreRuntimeConfig -Force
 
 # 스크립트 DLL을 직접 읽어서 필드 목록을 만든다. 소스 텍스트를 파싱하지 않아 실제 컴파일 결과와 항상 맞는다.
 & $csc /nologo /target:exe /langversion:latest /nostdlib+ /deterministic+ $pathMap `

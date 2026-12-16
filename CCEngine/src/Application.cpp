@@ -406,6 +406,7 @@ namespace CCEngine
     {
         std::cout << "CCEngine Started! (100% Native UI Mode)" << std::endl;
 
+        auto previousUpdate = std::chrono::steady_clock::now();
         while (!m_Window->ShouldClose()) // 게임 루프
         {
             auto frameStartedAt = std::chrono::steady_clock::now();
@@ -441,11 +442,16 @@ namespace CCEngine
             // 2. 엔진 로직과 레이어를 업데이트합니다.
             // =========================================================
             stageStartedAt = std::chrono::steady_clock::now();
+            // 렌더 횟수가 아니라 실제 경과 시간으로 이동한다. 창 이동이나 중단점에서
+            // 오래 멈춘 시간은 한 프레임에 전부 시뮬레이션하지 않는다.
+            const float deltaTime = (std::min)(0.25f,
+                std::chrono::duration<float>(stageStartedAt - previousUpdate).count());
+            previousUpdate = stageStartedAt;
             OnUpdate();
 
             for (Layer* layer : m_LayerStack)
             {
-                layer->OnUpdate(0.016f); // 델타타임 (임시 60FPS)
+                layer->OnUpdate(deltaTime);
             }
             AddHitchStage(hitchStages, "LayerUpdate", stageStartedAt);
 
@@ -498,7 +504,7 @@ namespace CCEngine
                 if (rootUI != nullptr)
                 {
                     stageStartedAt = std::chrono::steady_clock::now();
-                    rootUI->OnUpdate(0.016f);
+                    rootUI->OnUpdate(deltaTime);
                     AddHitchStage(hitchStages, isMainWindow ? "MainUIUpdate" : "SecondaryUIUpdate", stageStartedAt);
 
                     rootUI = win->GetRootUI();

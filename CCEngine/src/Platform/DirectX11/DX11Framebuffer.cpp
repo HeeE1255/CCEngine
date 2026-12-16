@@ -119,12 +119,7 @@ namespace CCEngine {
 
     void DX11Framebuffer::Unbind()
     {
-        auto context = DX11Context::Get();
-        auto deviceContext = context->GetDeviceContext();
-
-        // Backbuffer로 다시 복귀
-        ID3D11RenderTargetView* backBuffer = context->GetBackBufferRTV();
-        deviceContext->OMSetRenderTargets(1, &backBuffer, nullptr);
+        DX11Context::Get()->BindBackBuffer();
     }
 
     void DX11Framebuffer::Resize(uint32_t width, uint32_t height)

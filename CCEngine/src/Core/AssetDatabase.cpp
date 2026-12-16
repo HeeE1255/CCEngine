@@ -1,15 +1,23 @@
 #include "Core/AssetDatabase.h"
 
 #include "Core/ConsoleLog.h"
+#include "Core/AtomicFile.h"
 #include "Renderer/RuntimeShaderLibrary.h"
 #include "Renderer/ShaderCompiler.h"
 #include "json.hpp"
 
 #include <algorithm>
+#include <cstddef>
+#include <cstring>
+#include <cwctype>
 #include <fstream>
 #include <iomanip>
 #include <random>
 #include <sstream>
+#include <set>
+#include <map>
+#include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -22,6 +30,11 @@
 
 namespace CCEngine
 {
+/*
+#ifdef CC_ASSET_MOVE_TEST_HOOK
+    void AssetMoveTestCheckpoint(size_t completed);
+#endif
+*/
     namespace
     {
         std::unordered_map<std::string, AssetMetadata> s_GuidToMetadata;
@@ -31,6 +44,13 @@ namespace CCEngine
         std::filesystem::path s_LastScanRoot = "assets";
         bool s_HasScanned = false;
         bool s_IsDirty = true;
+        struct ReferenceProvider { std::string Owner; std::function<ExternalAssetReferences()> Collect; };
+        std::map<uint64_t, ReferenceProvider> s_ReferenceProviders;
+        std::mutex s_ReferenceMutex;
+        std::thread::id s_ReferenceThread;
+        uint64_t s_ReferenceRevision = 0;
+        uint64_t s_NextReferenceToken = 1;
+        bool s_ReferenceAuditActive = false;
 
         struct OrphanMetaFile
         {
@@ -202,11 +222,12 @@ namespace CCEngine
             if (!parentPath.empty() && !std::filesystem::exists(parentPath, ec))
                 return false;
 
-            std::ofstream out(metaPath);
-            if (!out.is_open())
+            std::string error;
+            if (!WriteTextFileAtomic(metaPath, data.dump(4), error))
+            {
+                ConsoleLog::Error("Metadata save failed; previous metadata preserved: " + metaPath.string() + ": " + error);
                 return false;
-
-            out << data.dump(4);
+            }
             return true;
         }
 
@@ -374,6 +395,332 @@ namespace CCEngine
             std::filesystem::remove_all(path, ec);
             return !ec;
 #endif
+        }
+
+        std::filesystem::path RecoveryRoot()
+        {
+            return std::filesystem::current_path() / ".ccengine" / "AssetRecovery";
+        }
+
+        // 이 집합은 저장하지 않는다. 정상 Undo 백업은 현재 세션에서 숨기고, 재시작하면 복구 목록에 나타나야 한다.
+        std::set<std::filesystem::path> s_ActiveDeleteRecovery;
+
+        bool IsLocalRecoveryPath(const std::filesystem::path& path)
+        {
+            const auto project = std::filesystem::current_path().lexically_normal();
+            const auto absolute = std::filesystem::absolute(path).lexically_normal();
+            const auto relative = absolute.lexically_relative(project);
+            if (relative.empty() || relative == "." || relative.is_absolute()) return false;
+            auto current = project;
+            for (const auto& part : relative)
+            {
+                if (part == "..") return false;
+                current /= part;
+#ifdef CC_PLATFORM_WINDOWS
+                const auto attributes = GetFileAttributesW(current.c_str());
+                if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+#else
+                if (std::filesystem::is_symlink(current)) return false;
+#endif
+            }
+            return true;
+        }
+
+        std::string RecoveryFingerprint(const std::filesystem::path& path, bool legacy = false)
+        {
+            uint64_t hash = 14695981039346656037ull;
+            uintmax_t bytes = 0;
+            const auto feed = [&](const char* data, size_t size)
+            {
+                for (size_t i = 0; i < size; ++i)
+                {
+                    hash ^= static_cast<unsigned char>(data[i]);
+                    hash *= 1099511628211ull;
+                }
+            };
+            std::vector<std::filesystem::path> paths{path};
+            if (std::filesystem::is_directory(path))
+                for (const auto& entry : std::filesystem::recursive_directory_iterator(path))
+                {
+                    if (!IsLocalRecoveryPath(entry.path())) throw std::runtime_error("Recovery tree contains a path redirect");
+                    if (paths.size() >= 20000) throw std::runtime_error("Recovery tree entry limit exceeded");
+                    paths.push_back(entry.path());
+                }
+            std::sort(paths.begin(), paths.end());
+            // 폴더는 파일 내용뿐 아니라 상대 경로와 빈 폴더도 검증한다. 순회 순서 차이는 정렬로 제거한다.
+            for (const auto& item : paths)
+            {
+                if (!IsLocalRecoveryPath(item)) throw std::runtime_error("Unsafe recovery content path");
+                const bool directory = std::filesystem::is_directory(item);
+                const auto name = item == path ? std::string(".") : item.lexically_relative(path).generic_string();
+                const auto header = std::string(directory ? "D" : "F") + std::to_string(name.size()) + ":" + name + ":";
+                if (!legacy) feed(header.data(), header.size());
+                if (directory) continue;
+                if (!std::filesystem::is_regular_file(item)) throw std::runtime_error("Unsupported recovery file type");
+                const auto size = std::filesystem::file_size(item);
+                const auto modified = std::filesystem::last_write_time(item);
+                bytes += size;
+                if (bytes > 8ull * 1024 * 1024 * 1024) throw std::runtime_error("Recovery content exceeds 8 GiB budget");
+                const auto length = std::to_string(size) + ":";
+                if (!legacy) feed(length.data(), length.size());
+                std::ifstream input(item, std::ios::binary);
+                if (!input) throw std::runtime_error("Cannot read recovery file");
+                char buffer[65536];
+                uintmax_t read = 0;
+                while (input.read(buffer, sizeof(buffer)) || input.gcount())
+                {
+                    read += static_cast<uintmax_t>(input.gcount());
+                    if (read > size) throw std::runtime_error("Recovery file grew during scan");
+                    feed(buffer, static_cast<size_t>(input.gcount()));
+                }
+                if (!input.eof() || read != size || size != std::filesystem::file_size(item) ||
+                    modified != std::filesystem::last_write_time(item)) throw std::runtime_error("Recovery file changed during scan");
+            }
+            return std::to_string(hash);
+        }
+
+        struct RecoveryCopy
+        {
+            std::filesystem::path Source, Destination;
+            bool Directory;
+            std::string Fingerprint;
+        };
+
+        std::vector<RecoveryCopy> PlanPartialDirectoryRecovery(const std::filesystem::path& original,
+            const std::filesystem::path& backup)
+        {
+            if (!IsLocalRecoveryPath(original) || !IsLocalRecoveryPath(backup) ||
+                !std::filesystem::is_directory(original) || !std::filesystem::is_directory(backup))
+                throw std::runtime_error("Invalid partial directory recovery paths");
+            size_t entries = 0;
+            // 원본에 새 파일이 생겼거나 기존 내용이 바뀌었다면 자동 병합하지 않는다. 삭제된 부분만 복원할 수 있어야 한다.
+            for (const auto& entry : std::filesystem::recursive_directory_iterator(original))
+            {
+                if (++entries > 20000 || !IsLocalRecoveryPath(entry.path()))
+                    throw std::runtime_error("Partial recovery tree is unsafe or exceeds entry budget");
+                const auto saved = backup / entry.path().lexically_relative(original);
+                if (!IsLocalRecoveryPath(saved) || !std::filesystem::exists(saved) ||
+                    entry.is_directory() != std::filesystem::is_directory(saved))
+                    throw std::runtime_error("Partial recovery contains added or replaced entries");
+                if (!entry.is_directory() && RecoveryFingerprint(entry.path()) != RecoveryFingerprint(saved))
+                    throw std::runtime_error("Partial recovery contains edited files; originals preserved");
+            }
+            std::vector<RecoveryCopy> missing;
+            entries = 0;
+            for (const auto& entry : std::filesystem::recursive_directory_iterator(backup))
+            {
+                if (++entries > 20000 || !IsLocalRecoveryPath(entry.path()))
+                    throw std::runtime_error("Partial recovery backup is unsafe or exceeds entry budget");
+                const auto destination = original / entry.path().lexically_relative(backup);
+                if (!IsLocalRecoveryPath(destination)) throw std::runtime_error("Unsafe restore destination");
+                if (!std::filesystem::exists(destination))
+                    missing.push_back({entry.path(), destination, entry.is_directory(),
+                        entry.is_directory() ? "" : RecoveryFingerprint(entry.path())});
+            }
+            std::sort(missing.begin(), missing.end(), [](const auto& a, const auto& b) { return a.Destination < b.Destination; });
+            return missing;
+        }
+
+        void RestorePartialDirectory(const std::filesystem::path& original, const std::filesystem::path& backup,
+            const std::string& expected)
+        {
+            if (RecoveryFingerprint(backup) != expected) throw std::runtime_error("Partial recovery backup changed");
+            const auto missing = PlanPartialDirectoryRecovery(original, backup);
+            for (const auto& file : missing)
+            {
+                if (!IsLocalRecoveryPath(file.Source) || !IsLocalRecoveryPath(file.Destination) ||
+                    std::filesystem::exists(file.Destination)) throw std::runtime_error("Restore destination changed during recovery");
+                if (file.Directory)
+                {
+                    if (!std::filesystem::create_directory(file.Destination)) throw std::runtime_error("Cannot restore missing directory");
+                    continue;
+                }
+                // 직접 복사하다 종료되면 반쪽 파일이 원본 자리를 차지한다. 검증된 임시 파일만 rename으로 게시한다.
+                const auto temporary = RecoveryRoot() / (std::to_string(std::random_device{}()) + "_" +
+                    std::to_string(std::random_device{}()) + ".restore");
+                if (!IsLocalRecoveryPath(temporary)) throw std::runtime_error("Unsafe temporary restore path");
+                std::filesystem::copy_file(file.Source, temporary, std::filesystem::copy_options::none);
+                if (RecoveryFingerprint(temporary) != file.Fingerprint)
+                    throw std::runtime_error("Restore copy differs from validated backup; temporary retained");
+                if (!IsLocalRecoveryPath(file.Destination) || std::filesystem::exists(file.Destination))
+                    throw std::runtime_error("Restore destination appeared; temporary retained");
+                std::filesystem::rename(temporary, file.Destination);
+            }
+            if (RecoveryFingerprint(original) != expected || RecoveryFingerprint(backup) != expected)
+                throw std::runtime_error("Directory changed during recovery; journal and backup retained");
+        }
+
+#ifdef CC_PLATFORM_WINDOWS
+        class LockedFileMove
+        {
+        public:
+            ~LockedFileMove()
+            {
+                for (HANDLE handle : m_Files) CloseHandle(handle);
+                for (const auto& entry : m_Parents) CloseHandle(entry.second);
+            }
+            LockedFileMove() = default;
+            LockedFileMove(const LockedFileMove&) = delete;
+            LockedFileMove& operator=(const LockedFileMove&) = delete;
+
+            void Prepare(const std::vector<std::pair<std::filesystem::path, std::filesystem::path>>& files)
+            {
+                if (!m_Files.empty() || files.empty() || files.size() > 3000)
+                    throw std::runtime_error("Invalid locked file move batch");
+                uint64_t total = 0;
+                for (const auto& file : files)
+                {
+                    if (!IsLocalRecoveryPath(file.first) || !IsLocalRecoveryPath(file.second))
+                        throw std::runtime_error("Unsafe locked move path");
+                    HoldParent(std::filesystem::absolute(file.first).parent_path());
+                    HoldParent(std::filesystem::absolute(file.second).parent_path());
+                    // DELETE 권한을 미리 확보해야 잠금을 풀지 않고 같은 파일 핸들로 rename할 수 있다.
+                    HANDLE handle = CreateFileW(file.first.c_str(), GENERIC_READ | DELETE, FILE_SHARE_READ,
+                        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+                    if (handle == INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot lock move source: " + file.first.string());
+                    try { m_Files.push_back(handle); }
+                    catch (...) { CloseHandle(handle); throw; }
+                    BY_HANDLE_FILE_INFORMATION info{};
+                    if (!GetFileInformationByHandle(handle, &info) ||
+                        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+                        throw std::runtime_error("Locked move requires regular files");
+                    const uint64_t size = (uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+                    if (size > 8ull * 1024 * 1024 * 1024 - total)
+                        throw std::runtime_error("Locked move exceeds 8 GiB budget");
+                    total += size;
+                    uint64_t hash = 14695981039346656037ull;
+                    const auto feed = [&](const char* data, size_t count)
+                    {
+                        for (size_t i = 0; i < count; ++i) { hash ^= static_cast<unsigned char>(data[i]); hash *= 1099511628211ull; }
+                    };
+                    // v2 복구 기록의 일반 파일 표현과 동일하다: 종류, 상대 이름 '.', 크기, 내용.
+                    const auto prefix = std::string("F1:.:") + std::to_string(size) + ":";
+                    feed(prefix.data(), prefix.size());
+                    char buffer[65536];
+                    uint64_t read = 0;
+                    for (;;)
+                    {
+                        DWORD count = 0;
+                        if (!ReadFile(handle, buffer, sizeof(buffer), &count, nullptr)) throw std::runtime_error("Locked move read failed");
+                        if (!count) break;
+                        read += count;
+                        if (read > size) throw std::runtime_error("Locked move source grew");
+                        feed(buffer, count);
+                    }
+                    BY_HANDLE_FILE_INFORMATION after{};
+                    if (read != size || !GetFileInformationByHandle(handle, &after) ||
+                        after.nFileSizeHigh != info.nFileSizeHigh || after.nFileSizeLow != info.nFileSizeLow ||
+                        CompareFileTime(&after.ftLastWriteTime, &info.ftLastWriteTime) != 0)
+                        throw std::runtime_error("Locked move source changed");
+                    Fingerprints.push_back(std::to_string(hash));
+                }
+            }
+
+            bool Rename(size_t index, const std::filesystem::path& destination) noexcept
+            {
+                try
+                {
+                    const auto absolute = std::filesystem::absolute(destination).lexically_normal();
+                    const auto parent = m_Parents.find(absolute.parent_path());
+                    if (index >= m_Files.size() || parent == m_Parents.end()) return false;
+                    // 부모 핸들은 경로 교체 방지용으로 유지한다. Win32 rename에는 완전한 경로를 전달한다.
+                    const auto name = absolute.native();
+                    const size_t bytes = offsetof(FILE_RENAME_INFO, FileName) + (name.size() + 1) * sizeof(wchar_t);
+                    std::vector<uint64_t> storage((bytes + sizeof(uint64_t) - 1) / sizeof(uint64_t), 0);
+                    auto* rename = reinterpret_cast<FILE_RENAME_INFO*>(storage.data());
+                    rename->ReplaceIfExists = FALSE;
+                    rename->RootDirectory = nullptr;
+                    rename->FileNameLength = static_cast<DWORD>(name.size() * sizeof(wchar_t));
+                    memcpy(rename->FileName, name.data(), rename->FileNameLength);
+                    // 목적지에 파일이 새로 생겨도 덮어쓰지 않는다. 실패 시 원본 핸들은 그대로 유지된다.
+                    return SetFileInformationByHandle(m_Files[index], FileRenameInfo, rename, static_cast<DWORD>(bytes)) != FALSE;
+                }
+                catch (...)
+                {
+                    // 경로/버퍼 준비 실패도 호출자의 역순 복구 경로로 보내야 앞선 이동이 방치되지 않는다.
+                    SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+                    return false;
+                }
+            }
+            std::vector<std::string> Fingerprints;
+
+        private:
+            void HoldParent(const std::filesystem::path& path)
+            {
+                const auto absolute = path.lexically_normal();
+                if (m_Parents.count(absolute)) return;
+                const auto parent = absolute.parent_path();
+                if (parent != absolute && !parent.empty()) HoldParent(parent);
+                HANDLE handle = CreateFileW(absolute.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+                if (handle == INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot lock move parent directory");
+                BY_HANDLE_FILE_INFORMATION info{};
+                if (!GetFileInformationByHandle(handle, &info) || !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+                    (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+                {
+                    CloseHandle(handle);
+                    throw std::runtime_error("Invalid move parent directory");
+                }
+                try { m_Parents.emplace(absolute, handle); }
+                catch (...) { CloseHandle(handle); throw; }
+            }
+            std::vector<HANDLE> m_Files;
+            std::map<std::filesystem::path, HANDLE> m_Parents;
+        };
+#endif
+
+        std::filesystem::path WriteMoveJournal(
+            const std::vector<std::pair<std::filesystem::path, std::filesystem::path>>& files,
+            const std::string& kind = "Move", const std::filesystem::path& existing = {},
+            const std::vector<std::string>* lockedFingerprints = nullptr)
+        {
+            if (lockedFingerprints && (kind != "Move" || lockedFingerprints->size() != files.size()))
+                throw std::runtime_error("Invalid locked move fingerprints");
+            if (!IsLocalRecoveryPath(RecoveryRoot())) throw std::runtime_error("Unsafe recovery directory");
+            std::filesystem::create_directories(RecoveryRoot());
+            nlohmann::json data = {{"Version", 2}, {"Kind", kind}, {"Project", std::filesystem::current_path().generic_string()},
+                {"Files", nlohmann::json::array()}};
+            for (const auto& file : files)
+            {
+                if (!IsLocalRecoveryPath(file.first) || !IsLocalRecoveryPath(file.second))
+                    throw std::runtime_error("Asset move is outside the project or crosses a reparse point");
+                const bool directory = std::filesystem::is_directory(file.first);
+                data["Files"].push_back({{"From", std::filesystem::absolute(file.first).generic_string()},
+                    {"To", std::filesystem::absolute(file.second).generic_string()}, {"Directory", directory},
+                    {"Fingerprint", lockedFingerprints ? lockedFingerprints->at(data["Files"].size()) : RecoveryFingerprint(file.first)}});
+                if (kind == "DeleteBackup" && std::filesystem::exists(file.second) &&
+                    data["Files"].back().at("Fingerprint") != RecoveryFingerprint(file.second))
+                    throw std::runtime_error("Deletion backup changed during journal preparation");
+            }
+            const auto name = std::string(kind == "DeleteBackup" ? "1_delete_" : "0_move_") +
+                std::to_string(std::random_device{}()) + "_" + std::to_string(std::random_device{}());
+            const auto journal = existing.empty() ? RecoveryRoot() / (name + ".json") : existing;
+            if (!IsLocalRecoveryPath(journal) || journal.parent_path() != RecoveryRoot() || journal.extension() != ".json")
+                throw std::runtime_error("Invalid recovery update path");
+            const auto temporary = RecoveryRoot() / (name + ".tmp");
+            const auto bytes = data.dump(2);
+            if (bytes.size() > 1024 * 1024 || files.empty() || files.size() > 3000)
+                throw std::runtime_error("Recovery journal budget exceeded");
+#ifdef CC_PLATFORM_WINDOWS
+            // 기록을 디스크에 밀어낸 뒤에만 첫 rename을 시작한다. 종료 시 마지막 로그가 없어도 복구 위치를 알 수 있다.
+            HANDLE handle = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (handle == INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot create move recovery journal");
+            DWORD written = 0;
+            const bool saved = WriteFile(handle, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr) &&
+                written == bytes.size() && FlushFileBuffers(handle);
+            CloseHandle(handle);
+            if (!saved) throw std::runtime_error("Cannot flush move recovery journal");
+            if (!MoveFileExW(temporary.c_str(), journal.c_str(), MOVEFILE_WRITE_THROUGH |
+                (existing.empty() ? 0 : MOVEFILE_REPLACE_EXISTING))) throw std::runtime_error("Cannot publish recovery journal");
+#else
+            std::ofstream output(temporary, std::ios::binary);
+            output << bytes;
+            output.flush();
+            if (!output) throw std::runtime_error("Cannot save move recovery journal");
+            output.close();
+            std::filesystem::rename(temporary, journal);
+#endif
+            return journal;
         }
 
         bool TryReadJsonFile(const std::filesystem::path& path, nlohmann::json& data)
@@ -948,6 +1295,16 @@ namespace CCEngine
 
     void AssetDatabase::Scan(const std::filesystem::path& rootDirectory)
     {
+        static bool recoveryWarningShown = false;
+        if (!GetPendingAssetRecoveryJournals().empty())
+        {
+            // 중간 이동의 meta를 고아 파일로 오인해 복구하기 전에 GUID를 새로 발급하지 않는다.
+            if (!recoveryWarningShown)
+                ConsoleLog::Warning("Asset recovery journals found. Scan deferred; use Asset Browser > Recover Asset Operations.");
+            recoveryWarningShown = true;
+            return;
+        }
+        recoveryWarningShown = false;
         s_GuidToMetadata.clear();
         s_PathToGuid.clear();
         s_LastScanRoot = rootDirectory;
@@ -1331,10 +1688,20 @@ namespace CCEngine
         AssetMetadata metadata;
         const auto metaPath = GetMetaPath(assetPath);
         bool hasReadableMeta = false;
-        if (std::filesystem::exists(metaPath, ec) && !ec)
+        const bool metaExists = std::filesystem::exists(metaPath, ec);
+        if (ec)
+        {
+            ConsoleLog::Error("Metadata access failed; GUID unchanged: " + metaPath.string());
+            return false;
+        }
+        if (metaExists)
         {
             if (!ReadMetaFile(metaPath, metadata))
-                metadata.Guid = GenerateGuid();
+            {
+                // 손상된 meta를 새 GUID로 덮으면 기존 씬의 참조가 끊어진다. 복구 전까지 원본을 보존한다.
+                ConsoleLog::Error("Metadata is unreadable; automatic GUID replacement refused: " + metaPath.string());
+                return false;
+            }
             else
                 hasReadableMeta = true;
         }
@@ -1396,7 +1763,15 @@ namespace CCEngine
 
         AssetMetadata previousMetadata;
         const std::filesystem::path metaPath = GetMetaPath(assetPath);
-        const bool hadReadableMeta = std::filesystem::exists(metaPath, ec) && !ec && ReadMetaFile(metaPath, previousMetadata);
+        ec.clear();
+        const bool metaExists = std::filesystem::exists(metaPath, ec);
+        if (ec || (metaExists && !ReadMetaFile(metaPath, previousMetadata)))
+        {
+            result.Message = "Reimport refused: metadata is inaccessible or corrupt; existing GUID/file preserved: " + metaPath.string();
+            ConsoleLog::Error(result.Message);
+            return result;
+        }
+        const bool hadReadableMeta = metaExists;
         if (!force && hadReadableMeta && !NeedsImport(assetPath, previousMetadata))
         {
             result.Success = true;
@@ -1531,6 +1906,831 @@ namespace CCEngine
         return report;
     }
 
+    uint64_t AssetDatabase::RegisterReferenceProvider(const std::string& owner, std::function<ExternalAssetReferences()> collect)
+    {
+        std::lock_guard<std::mutex> lock(s_ReferenceMutex);
+        if (s_ReferenceThread == std::thread::id{}) s_ReferenceThread = std::this_thread::get_id();
+        if (s_ReferenceAuditActive || s_ReferenceThread != std::this_thread::get_id() || owner.empty() || owner.size() > 256 || !collect || s_ReferenceProviders.size() >= 256)
+            return 0;
+        for (const auto& item : s_ReferenceProviders) if (item.second.Owner == owner) return 0;
+        const auto token = s_NextReferenceToken++;
+        s_ReferenceProviders.emplace(token, ReferenceProvider{owner, std::move(collect)});
+        ++s_ReferenceRevision;
+        return token;
+    }
+
+    bool AssetDatabase::UnregisterReferenceProvider(uint64_t token)
+    {
+        ReferenceProvider retired;
+        {
+            std::lock_guard<std::mutex> lock(s_ReferenceMutex);
+            const auto found = s_ReferenceProviders.find(token);
+            if (s_ReferenceAuditActive || s_ReferenceThread != std::this_thread::get_id() || found == s_ReferenceProviders.end()) return false;
+            retired = std::move(found->second);
+            s_ReferenceProviders.erase(found);
+            ++s_ReferenceRevision;
+        }
+        return true;
+    }
+
+    ExternalAssetReferenceAudit AssetDatabase::CollectExternalReferences()
+    {
+        ExternalAssetReferenceAudit result;
+        std::map<uint64_t, ReferenceProvider> providers;
+        {
+            std::lock_guard<std::mutex> lock(s_ReferenceMutex);
+            result.Revision = s_ReferenceRevision;
+            if (s_ReferenceAuditActive || s_ReferenceThread != std::this_thread::get_id() || s_ReferenceProviders.empty())
+            {
+                result.ProtectionReasons.push_back("reference providers missing or called outside editor thread");
+                return result;
+            }
+            providers = s_ReferenceProviders;
+            s_ReferenceAuditActive = true;
+        }
+        struct AuditScope
+        {
+            ~AuditScope() { std::lock_guard<std::mutex> lock(s_ReferenceMutex); s_ReferenceAuditActive = false; }
+        } scope;
+        size_t bytes = 0;
+        for (const auto& item : providers)
+        {
+            result.ProviderTokens.push_back(item.first);
+            try
+            {
+                // 수집 중 공급자 해제/언로드를 허용하지 않는다. 콜백은 잠금 밖에서 실행하되 등록 API는 실패한다.
+                const auto references = item.second.Collect();
+                if (!references.Complete)
+                    result.ProtectionReasons.push_back(item.second.Owner + ": " +
+                        (references.Reason.empty() ? "reference coverage unavailable" : references.Reason.substr(0, 2048)));
+                if (result.Paths.size() + result.Guids.size() + references.Paths.size() + references.Guids.size() > 20000)
+                    throw std::runtime_error("external reference entry budget exceeded");
+                for (const auto& path : references.Paths) bytes += path.native().size() * sizeof(std::filesystem::path::value_type);
+                for (const auto& guid : references.Guids) bytes += guid.size();
+                if (bytes > 8u * 1024u * 1024u) throw std::runtime_error("external reference byte budget exceeded");
+                result.Paths.insert(result.Paths.end(), references.Paths.begin(), references.Paths.end());
+                result.Guids.insert(result.Guids.end(), references.Guids.begin(), references.Guids.end());
+            }
+            catch (const std::exception& error) { result.ProtectionReasons.push_back(item.second.Owner + ": " + error.what()); }
+            catch (...) { result.ProtectionReasons.push_back(item.second.Owner + ": reference provider failed"); }
+        }
+        {
+            std::lock_guard<std::mutex> lock(s_ReferenceMutex);
+            if (result.Revision != s_ReferenceRevision)
+                result.ProtectionReasons.push_back("reference provider registration changed during audit");
+        }
+        result.Complete = result.ProtectionReasons.empty();
+        return result;
+    }
+
+    std::filesystem::path AssetDatabase::GetGeneratedRecordPath(const std::filesystem::path& path)
+    {
+        auto record = path;
+        record += ".ccgenerated";
+        return record;
+    }
+
+    std::filesystem::path AssetDatabase::BeginAssetMoveRecovery(
+        const std::vector<std::pair<std::filesystem::path, std::filesystem::path>>& moves)
+    {
+        try
+        {
+            std::vector<std::pair<std::filesystem::path, std::filesystem::path>> files;
+            std::set<std::filesystem::path> paths;
+            for (const auto& move : moves)
+            {
+                std::vector<std::pair<std::filesystem::path, std::filesystem::path>> bundle{move};
+                if (!std::filesystem::is_directory(move.first))
+                    for (const auto& pair : {std::make_pair(GetMetaPath(move.first), GetMetaPath(move.second)),
+                        std::make_pair(GetGeneratedRecordPath(move.first), GetGeneratedRecordPath(move.second))})
+                    {
+                        if (std::filesystem::exists(pair.second)) throw std::runtime_error("Recovery destination sidecar exists");
+                        if (std::filesystem::exists(pair.first)) bundle.push_back(pair);
+                    }
+                for (const auto& pair : bundle)
+                {
+                    if (std::filesystem::exists(pair.second) || !std::filesystem::exists(pair.first) ||
+                        !paths.insert(std::filesystem::absolute(pair.first).lexically_normal()).second ||
+                        !paths.insert(std::filesystem::absolute(pair.second).lexically_normal()).second)
+                        throw std::runtime_error("Recovery command has missing, conflicting or repeated paths");
+                    files.push_back(pair);
+                }
+            }
+            std::filesystem::path previous;
+            for (const auto& path : paths)
+            {
+                if (!previous.empty())
+                {
+                    const auto relative = path.lexically_relative(previous);
+                    if (!relative.empty() && !relative.is_absolute() && *relative.begin() != "..")
+                        throw std::runtime_error("Nested move selections must be handled as one parent bundle");
+                }
+                previous = path;
+            }
+            return WriteMoveJournal(files);
+        }
+        catch (const std::exception& error)
+        {
+            ConsoleLog::Error("Command recovery preparation failed: " + std::string(error.what()));
+            return {};
+        }
+    }
+
+    std::filesystem::path AssetDatabase::RegisterDeleteBackupRecovery(const std::filesystem::path& source,
+        const std::filesystem::path& backup, const std::filesystem::path& journal)
+    {
+        try
+        {
+            std::vector<std::pair<std::filesystem::path, std::filesystem::path>> files{{source, backup}};
+            if (!std::filesystem::is_directory(source))
+                for (const auto& pair : {std::make_pair(GetMetaPath(source), GetMetaPath(backup)),
+                    std::make_pair(GetGeneratedRecordPath(source), GetGeneratedRecordPath(backup))})
+                    if (std::filesystem::exists(pair.first)) files.push_back(pair);
+            for (const auto& file : files)
+            {
+                if (!IsLocalRecoveryPath(file.first) || !IsLocalRecoveryPath(file.second))
+                    throw std::runtime_error("Unsafe deletion backup path");
+                if (std::filesystem::exists(file.second) && RecoveryFingerprint(file.first) != RecoveryFingerprint(file.second))
+                    throw std::runtime_error("Deletion backup differs from source");
+                if (journal.empty() && !std::filesystem::exists(file.second))
+                    throw std::runtime_error("Deletion backup is incomplete");
+            }
+            const auto recorded = WriteMoveJournal(files, "DeleteBackup", journal);
+            s_ActiveDeleteRecovery.insert(recorded);
+            return recorded;
+        }
+        catch (const std::exception& error)
+        {
+            ConsoleLog::Error("Deletion recovery registration failed: " + std::string(error.what()));
+            return {};
+        }
+    }
+
+    bool AssetDatabase::CompleteAssetRecoveryJournal(const std::filesystem::path& journal)
+    {
+        if (journal.empty()) return true;
+        try
+        {
+            if (!IsLocalRecoveryPath(journal) || journal.parent_path() != RecoveryRoot() || journal.extension() != ".json")
+                throw std::runtime_error("Invalid completed recovery path");
+            // .done 게시가 commit 경계다. 그 뒤 청소 중 종료되어도 다시 미완료 이동으로 복원하지 않는다.
+            auto completed = journal;
+            completed.replace_extension(".done");
+#ifdef CC_PLATFORM_WINDOWS
+            if (!MoveFileExW(journal.c_str(), completed.c_str(), MOVEFILE_WRITE_THROUGH))
+                throw std::runtime_error("Cannot commit recovery journal");
+#else
+            std::filesystem::rename(journal, completed);
+#endif
+            s_ActiveDeleteRecovery.erase(journal);
+            std::error_code ec;
+            std::filesystem::remove(completed, ec);
+            if (ec) ConsoleLog::Warning("Completed recovery record retained: " + completed.string());
+            return true;
+        }
+        catch (const std::exception& error)
+        {
+            ConsoleLog::Error("Recovery completion failed: " + std::string(error.what()));
+            return false;
+        }
+    }
+
+    AssetFileMoveResult AssetDatabase::MoveAssetFileBatch(
+        const std::vector<std::pair<std::filesystem::path, std::filesystem::path>>& files,
+        const std::function<bool(const std::vector<std::string>&)>& finalValidation)
+    {
+        AssetFileMoveResult result;
+#ifdef CC_PLATFORM_WINDOWS
+        static thread_local bool batchActive = false;
+        if (batchActive)
+        {
+            result.Message = "Reentrant batch moves are not allowed";
+            return result;
+        }
+        struct BatchScope
+        {
+            bool& Active;
+            explicit BatchScope(bool& active) : Active(active) { Active = true; }
+            ~BatchScope() { Active = false; }
+        } scope(batchActive);
+        LockedFileMove locked;
+        try
+        {
+            if (files.empty() || files.size() > 3000 || !finalValidation)
+                throw std::runtime_error("Missing move files or final validation");
+            std::set<std::wstring> paths;
+            for (const auto& file : files)
+            {
+                for (const auto& path : {file.first, file.second})
+                {
+                    if (!IsLocalRecoveryPath(path)) throw std::runtime_error("Unsafe batch move path");
+                    auto key = std::filesystem::absolute(path).lexically_normal().native();
+                    std::transform(key.begin(), key.end(), key.begin(), [](wchar_t c) { return std::towlower(c); });
+                    if (!paths.insert(std::move(key)).second) throw std::runtime_error("Duplicate or overlapping move paths");
+                }
+                if (!std::filesystem::is_regular_file(file.first) || std::filesystem::exists(file.second) ||
+                    !std::filesystem::is_directory(std::filesystem::absolute(file.second).parent_path()))
+                    throw std::runtime_error("Missing source/parent or occupied move destination");
+            }
+            locked.Prepare(files);
+            // 기준 검사를 먼저 하고 잠금을 잡으면 그 사이 파일이 바뀔 수 있다. 최종 승인은 잠긴 내용으로 받는다.
+            if (!finalValidation(locked.Fingerprints))
+                throw std::runtime_error("Final validation rejected the locked file batch");
+            result.RecoveryJournal = WriteMoveJournal(files, "Move", {}, &locked.Fingerprints);
+        }
+        catch (const std::exception& error)
+        {
+            result.Message = error.what();
+            return result;
+        }
+        catch (...)
+        {
+            result.Message = "Final validation failed with an unknown exception";
+            return result;
+        }
+
+        size_t moved = 0;
+        DWORD moveError = ERROR_SUCCESS;
+        for (; moved < files.size(); ++moved)
+        {
+            if (!locked.Rename(moved, files[moved].second)) { moveError = GetLastError(); break; }
+/*
+#ifdef CC_ASSET_MOVE_TEST_HOOK
+            // 이 분기는 local QA 전용 실행 파일에서만 컴파일한다. 엔진 프로젝트에서는 매크로를 정의하지 않는다.
+            AssetMoveTestCheckpoint(moved + 1);
+#endif
+*/
+        }
+        if (moved == files.size())
+        {
+            // 파일 이동 성공과 복구 기록 commit 성공은 다르다. 후자 실패를 일반 성공으로 감추지 않는다.
+            if (CompleteAssetRecoveryJournal(result.RecoveryJournal))
+            {
+                result.Status = AssetFileMoveStatus::Completed;
+                result.RecoveryJournal.clear();
+                result.Message = "File batch moved and committed";
+            }
+            else
+            {
+                result.Status = AssetFileMoveStatus::RecoveryRequired;
+                result.Message = "Files moved, but journal commit failed; recovery is required";
+            }
+            return result;
+        }
+        const auto failedIndex = moved;
+        bool restored = true;
+        while (moved > 0)
+        {
+            --moved;
+            if (!locked.Rename(moved, files[moved].first)) restored = false;
+        }
+        if (restored && CompleteAssetRecoveryJournal(result.RecoveryJournal))
+        {
+            result.Status = AssetFileMoveStatus::RolledBack;
+            result.RecoveryJournal.clear();
+            result.Message = "Move failed at file " + std::to_string(failedIndex) + " (Win32 " +
+                std::to_string(moveError) + "); all earlier moves rolled back";
+        }
+        else
+        {
+            result.Status = AssetFileMoveStatus::RecoveryRequired;
+            result.Message = "Move/rollback did not commit; recovery journal retained";
+        }
+#else
+        result.Message = "Locked batch moves are not supported on this platform";
+#endif
+        return result;
+    }
+
+    bool AssetDatabase::PrepareAssetQuarantineStorage()
+    {
+        try
+        {
+            const auto root = std::filesystem::current_path() / ".ccengine" / "AssetQuarantine";
+            if (!IsLocalRecoveryPath(root)) return false;
+            std::filesystem::create_directories(root);
+            return IsLocalRecoveryPath(root);
+        }
+        catch (...) { return false; }
+    }
+
+    AssetFileMoveResult AssetDatabase::QuarantineAssetFiles(const std::vector<std::filesystem::path>& files,
+        const std::function<bool(const std::vector<std::string>&)>& finalValidation)
+    {
+        AssetFileMoveResult rejected;
+        try
+        {
+            if (files.empty() || files.size() > 1536 || !finalValidation || !GetPendingAssetRecoveryJournals().empty())
+                throw std::runtime_error("Invalid quarantine request or unresolved asset recovery");
+            const auto root = std::filesystem::current_path() / ".ccengine" / "AssetQuarantine";
+            if (!IsLocalRecoveryPath(root)) throw std::runtime_error("Unsafe quarantine root");
+            std::filesystem::create_directories(root);
+            const auto folder = root / (std::to_string(std::random_device{}()) + "_" + std::to_string(std::random_device{}()));
+            if (!std::filesystem::create_directory(folder)) throw std::runtime_error("Quarantine folder already exists");
+            std::vector<std::pair<std::filesystem::path, std::filesystem::path>> moves;
+            for (size_t i = 0; i < files.size(); ++i)
+            {
+                if (!IsLocalRecoveryPath(files[i]) || !std::filesystem::is_regular_file(files[i]))
+                    throw std::runtime_error("Quarantine requires project-local regular files");
+                const auto relative = std::filesystem::absolute(files[i]).lexically_normal().lexically_relative(root.parent_path());
+                if (!relative.empty() && *relative.begin() != "..")
+                    throw std::runtime_error("Internal recovery files cannot be quarantined");
+                const auto destination = folder / std::to_string(i) / files[i].filename();
+                std::filesystem::create_directory(destination.parent_path());
+                moves.emplace_back(files[i], destination);
+            }
+            const auto record = folder / "record.json";
+            const auto prepared = folder / "record.pending";
+            // 격리 성공 뒤에도 원래 경로를 잊으면 안 된다. 첫 이동 전에 복원용 기록을 별도로 영속화한다.
+            // 이동 중 중단은 기존 저널, 정상 격리 이후의 사용자 복원은 이 기록이 맡는다.
+            auto result = MoveAssetFileBatch(moves, [&](const auto& fingerprints)
+            {
+                if (!finalValidation(fingerprints)) return false;
+                const auto journal = WriteMoveJournal(moves, "Move", {}, &fingerprints);
+#ifdef CC_PLATFORM_WINDOWS
+                if (!MoveFileExW(journal.c_str(), prepared.c_str(), MOVEFILE_WRITE_THROUGH))
+                    throw std::runtime_error("Cannot publish quarantine restore record; recovery journal retained");
+#else
+                std::filesystem::rename(journal, prepared);
+#endif
+                return true;
+            });
+            // 이동 commit 전 기록은 복원 메뉴에 게시하지 않는다. 실패 흔적은 지우지 않고 별도 상태로 보존한다.
+            if (std::filesystem::exists(prepared) && result.Status != AssetFileMoveStatus::RecoveryRequired)
+            {
+                const auto destination = result.Status == AssetFileMoveStatus::Completed ? record : folder / "record.failed";
+#ifdef CC_PLATFORM_WINDOWS
+                if (!MoveFileExW(prepared.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH))
+#else
+                std::error_code publishError;
+                std::filesystem::rename(prepared, destination, publishError);
+                if (publishError)
+#endif
+                {
+                    result.Status = AssetFileMoveStatus::RecoveryRequired;
+                    result.RecoveryJournal = prepared;
+                    result.Message = "Quarantine record publication failed; pending record retained: " + prepared.string();
+                }
+            }
+            return result;
+        }
+        catch (const std::exception& error) { rejected.Message = error.what(); }
+        return rejected;
+    }
+
+    std::vector<std::filesystem::path> AssetDatabase::GetAssetQuarantineRecords()
+    {
+        const auto root = std::filesystem::current_path() / ".ccengine" / "AssetQuarantine";
+        std::vector<std::filesystem::path> records;
+        try
+        {
+            if (!IsLocalRecoveryPath(root)) throw std::runtime_error("Unsafe quarantine root");
+            if (!std::filesystem::exists(root)) return records;
+            size_t count = 0;
+            for (const auto& entry : std::filesystem::directory_iterator(root))
+            {
+                if (++count > 1000 || !IsLocalRecoveryPath(entry.path())) throw std::runtime_error("Invalid quarantine inventory");
+                const auto record = entry.path() / "record.json";
+                if (entry.is_directory() && std::filesystem::exists(record)) records.push_back(record);
+                const auto pending = entry.path() / "record.pending";
+                if (entry.is_directory() && std::filesystem::exists(pending)) records.push_back(pending);
+            }
+            std::sort(records.begin(), records.end());
+        }
+        catch (const std::exception& error)
+        {
+            ConsoleLog::Error(error.what());
+            records.push_back(root); // 읽기 실패를 빈 보관함으로 오인하지 않는다.
+        }
+        return records;
+    }
+
+    bool AssetDatabase::RestoreAssetQuarantine(const std::filesystem::path& record)
+    {
+        try
+        {
+            const auto root = std::filesystem::current_path() / ".ccengine" / "AssetQuarantine";
+            if (!GetPendingAssetRecoveryJournals().empty() || !IsLocalRecoveryPath(record) ||
+                (record.filename() != "record.json" && record.filename() != "record.pending") || record.parent_path().parent_path() != root ||
+                std::filesystem::file_size(record) > 1024 * 1024)
+                throw std::runtime_error("Resolve pending recovery first or select a valid quarantine record");
+            nlohmann::json data;
+            if (!TryReadJsonFile(record, data) || data.at("Version") != 2 || data.at("Kind") != "Move" ||
+                data.at("Project") != std::filesystem::current_path().generic_string() ||
+                !data.at("Files").is_array() || data.at("Files").empty() || data.at("Files").size() > 1536)
+                throw std::runtime_error("Invalid quarantine restore record");
+            for (const auto& file : data.at("Files"))
+            {
+                const std::filesystem::path to(file.at("To").get<std::string>());
+                const std::filesystem::path from(file.at("From").get<std::string>());
+                const auto relative = to.lexically_normal().lexically_relative(record.parent_path());
+                const auto internal = from.lexically_normal().lexically_relative(root.parent_path());
+                if (relative.empty() || relative.is_absolute() || *relative.begin() == ".." ||
+                    to.lexically_normal().parent_path().parent_path() != record.parent_path() ||
+                    !from.is_absolute() || (!internal.empty() && *internal.begin() != "..") || file.at("Directory") != false)
+                    throw std::runtime_error("Quarantine destination escapes its record folder");
+            }
+            // 구버전의 실패 기록을 성공한 격리로 취급하지 않는다. 최소 하나의 보관 파일이 실제로 있어야 한다.
+            const bool hasStoredFile = std::any_of(data.at("Files").begin(), data.at("Files").end(), [](const auto& file)
+            {
+                return std::filesystem::exists(std::filesystem::path(file.at("To").template get<std::string>()));
+            });
+            if (!hasStoredFile) throw std::runtime_error("No quarantined files exist; record is stale or restoration already completed");
+            if (!IsLocalRecoveryPath(RecoveryRoot())) throw std::runtime_error("Unsafe recovery root");
+            std::filesystem::create_directories(RecoveryRoot());
+            const auto journal = RecoveryRoot() / ("0_quarantine_" + record.parent_path().filename().string() + ".json");
+            const auto temporary = std::filesystem::path(journal.string() + ".tmp");
+            // 복사본을 게시하기 전 flush하여 종료 후에도 기존 복구 메뉴로 이어갈 수 있게 한다.
+#ifdef CC_PLATFORM_WINDOWS
+            const auto bytes = data.dump(2);
+            HANDLE handle = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (handle == INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot prepare quarantine recovery");
+            DWORD written = 0;
+            const bool saved = WriteFile(handle, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr) &&
+                written == bytes.size() && FlushFileBuffers(handle);
+            CloseHandle(handle);
+            if (!saved || !MoveFileExW(temporary.c_str(), journal.c_str(), MOVEFILE_WRITE_THROUGH))
+                throw std::runtime_error("Cannot publish quarantine recovery");
+#else
+            return false;
+#endif
+            if (!RecoverAssetBundleMove(journal)) return false;
+            auto restored = record;
+            restored.replace_extension("restored");
+            std::filesystem::rename(record, restored);
+            MarkDirty();
+            return true;
+        }
+        catch (const std::exception& error)
+        {
+            ConsoleLog::Error("Quarantine restore blocked: " + std::string(error.what()));
+            return false;
+        }
+    }
+
+    bool AssetDatabase::MoveAssetBundleFiles(const std::filesystem::path& from, const std::filesystem::path& to)
+    {
+        std::error_code ec;
+        if (from.empty() || to.empty() || !std::filesystem::exists(from, ec) || ec)
+            return false;
+        std::vector<std::pair<std::filesystem::path, std::filesystem::path>> files{{from, to}};
+        if (!std::filesystem::is_directory(from, ec))
+        {
+            if (ec) return false;
+            for (const auto& pair : {std::make_pair(GetMetaPath(from), GetMetaPath(to)),
+                std::make_pair(GetGeneratedRecordPath(from), GetGeneratedRecordPath(to))})
+            {
+                // 원본에 부속 파일이 없어도 목적지에 남은 기록을 다른 에셋에 붙여서는 안 된다.
+                if (std::filesystem::exists(pair.second, ec) || ec) return false;
+                if (std::filesystem::exists(pair.first, ec)) files.push_back(pair);
+                if (ec) return false;
+            }
+        }
+        if (ec) return false;
+        for (const auto& file : files)
+            if (std::filesystem::exists(file.second, ec) || ec) return false;
+        if (!to.parent_path().empty()) std::filesystem::create_directories(to.parent_path(), ec);
+        if (ec) return false;
+
+#ifdef CC_PLATFORM_WINDOWS
+        if (std::filesystem::is_regular_file(from, ec) && !ec)
+        {
+            // 일반 사용자 이동은 참조 제거 판단이 필요 없다. 정리 기능은 별도의 엄격한 검증 콜백을 제공해야 한다.
+            const auto result = MoveAssetFileBatch(files, [](const auto&) { return true; });
+            if (result.Status == AssetFileMoveStatus::Completed) return true;
+            ConsoleLog::Error(result.Message + (result.RecoveryJournal.empty() ? "" : ": " + result.RecoveryJournal.string()));
+            return false;
+        }
+        if (ec) return false;
+#endif
+        std::filesystem::path journal;
+        try
+        {
+            journal = WriteMoveJournal(files);
+        }
+        catch (const std::exception& error)
+        {
+            ConsoleLog::Error("Asset move cancelled before mutation: " + std::string(error.what()));
+            return false;
+        }
+        size_t moved = 0;
+        for (; moved < files.size(); ++moved)
+        {
+            std::filesystem::rename(files[moved].first, files[moved].second, ec);
+            if (ec) break;
+        }
+        if (moved == files.size())
+        {
+            CompleteAssetRecoveryJournal(journal);
+            return true;
+        }
+        ConsoleLog::Error("Asset bundle move failed: " + ec.message());
+        // 여러 rename은 원자적이지 않다. 실패하면 역순으로 되돌리고 복구 실패 경로도 남긴다.
+        bool restored = true;
+        while (moved > 0)
+        {
+            --moved;
+            std::error_code rollback;
+            std::filesystem::rename(files[moved].second, files[moved].first, rollback);
+            if (rollback)
+            {
+                restored = false;
+                ConsoleLog::Error("Asset bundle rollback failed; recovery file: " + files[moved].second.string());
+            }
+        }
+        if (restored) CompleteAssetRecoveryJournal(journal);
+        else ConsoleLog::Error("Asset recovery journal retained: " + journal.string());
+        return false;
+    }
+
+    std::vector<std::filesystem::path> AssetDatabase::GetPendingAssetRecoveryJournals()
+    {
+        std::vector<std::filesystem::path> result;
+        try
+        {
+            if (!IsLocalRecoveryPath(RecoveryRoot())) throw std::runtime_error("Unsafe recovery directory");
+            if (!std::filesystem::exists(RecoveryRoot())) return result;
+            for (const auto& entry : std::filesystem::directory_iterator(RecoveryRoot()))
+            {
+                if (result.size() >= 1000) throw std::runtime_error("Recovery journal limit exceeded");
+                if (entry.is_regular_file() && entry.path().extension() == ".json" &&
+                    !s_ActiveDeleteRecovery.count(entry.path())) result.push_back(entry.path());
+            }
+            std::sort(result.begin(), result.end());
+        }
+        catch (const std::exception& error)
+        {
+            ConsoleLog::Error("Recovery listing failed; manual inspection required: " + std::string(error.what()));
+            // 목록을 읽지 못한 것을 '복구할 작업 없음'으로 해석하면 백업이 정리될 수 있다.
+            result.push_back(RecoveryRoot());
+        }
+        return result;
+    }
+
+    namespace
+    {
+        void ValidateNewMaterialPairs(const std::vector<AssetDatabase::TextRecoveryEntry>& entries)
+        {
+            size_t materials = 0, bytes = 0;
+            for (const auto& entry : entries)
+            {
+                const bool material = AssetDatabase::GetAssetKind(entry.Path) == AssetKind::Material;
+                if (material && ++materials > 128) throw std::runtime_error("Material recovery count exceeded");
+                const auto size = entry.Before.size() + entry.After.size();
+                if (size > 16u * 1024u * 1024u - bytes) throw std::runtime_error("Material recovery budget exceeded");
+                bytes += size;
+                if (entry.Existed) continue;
+                const auto partner = material ? AssetDatabase::GetMetaPath(entry.Path) : GetAssetPathFromMetaPath(entry.Path);
+                if (!std::any_of(entries.begin(), entries.end(), [&](const auto& candidate) {
+                    return !candidate.Existed && std::filesystem::absolute(candidate.Path).lexically_normal()
+                        == std::filesystem::absolute(partner).lexically_normal(); }))
+                    throw std::runtime_error("New material and metadata must be journaled together");
+            }
+        }
+    }
+
+    bool AssetDatabase::PlanNewMaterialRecovery(const std::filesystem::path& path, const std::string& contents,
+        std::vector<TextRecoveryEntry>& entries)
+    {
+        try
+        {
+            const auto meta = GetMetaPath(path);
+            if (!IsLocalRecoveryPath(path) || !IsLocalRecoveryPath(meta) || GetAssetKind(path) != AssetKind::Material
+                || std::filesystem::exists(path) || std::filesystem::exists(meta) || contents.empty())
+                throw std::runtime_error("New material or metadata path is occupied or unsafe");
+            // 게시 전에 GUID와 해시까지 확정한다. 복구 시 이번 작업이 만든 meta인지 바이트로 구분한다.
+            uint64_t hash = 14695981039346656037ull;
+            for (unsigned char byte : contents) { hash ^= byte; hash *= 1099511628211ull; }
+            std::stringstream digest;
+            digest << std::hex << std::setfill('0') << std::setw(16) << hash;
+            nlohmann::json data = {{"guid", GenerateGuid()}, {"type", AssetKindToString(AssetKind::Material)},
+                {"sourcePath", MakePortablePath(path).generic_string()}, {"importer", GetImporterForKind(AssetKind::Material)},
+                {"fileHash", digest.str()}, {"version", 1u}};
+            entries.push_back({path, {}, contents, false});
+            entries.push_back({meta, {}, data.dump(4), false});
+            return true;
+        }
+        catch (const std::exception& error)
+        {
+            ConsoleLog::Error("New material recovery preparation failed: " + std::string(error.what()));
+            return false;
+        }
+    }
+
+    std::filesystem::path AssetDatabase::BeginTextEditRecovery(const std::vector<TextRecoveryEntry>& entries, bool modelReimport)
+    {
+        try
+        {
+            if (entries.empty() || entries.size() > (modelReimport ? 256u : 2u) || !GetPendingAssetRecoveryJournals().empty()
+                || !IsLocalRecoveryPath(RecoveryRoot())) throw std::runtime_error("Text recovery preparation blocked");
+            std::filesystem::create_directories(RecoveryRoot());
+            ValidateNewMaterialPairs(entries);
+            nlohmann::json data = {{"Version", 2}, {"Kind", modelReimport ? "ModelReimport" : "TextEdit"},
+                {"Project", std::filesystem::current_path().generic_string()}, {"Files", nlohmann::json::array()}};
+            std::set<std::wstring> paths;
+            size_t contentBytes = 0;
+            for (const auto& entry : entries)
+            {
+                if (!IsLocalRecoveryPath(entry.Path) || entry.Before.size() > 4u * 1024u * 1024u
+                    || entry.After.size() > 4u * 1024u * 1024u)
+                    throw std::runtime_error("Unsupported material recovery entry");
+                const bool material = GetAssetKind(entry.Path) == AssetKind::Material;
+                const bool newMeta = modelReimport && !entry.Existed && entry.Path.extension() == ".meta"
+                    && std::any_of(entries.begin(), entries.end(), [&](const auto& candidate) {
+                        return !candidate.Existed && GetAssetKind(candidate.Path) == AssetKind::Material
+                            && std::filesystem::absolute(GetMetaPath(candidate.Path)).lexically_normal()
+                                == std::filesystem::absolute(entry.Path).lexically_normal(); });
+                if ((!material && !newMeta) || (!entry.Existed && (!modelReimport || !entry.Before.empty() || entry.After.empty())))
+                    throw std::runtime_error("Unsupported new material recovery entry");
+                const size_t entryBytes = entry.Before.size() + entry.After.size();
+                if (entryBytes > 16u * 1024u * 1024u - contentBytes)
+                    throw std::runtime_error("Material recovery content budget exceeded");
+                contentBytes += entryBytes;
+                auto path = std::filesystem::weakly_canonical(entry.Path);
+                auto key = path.wstring();
+                std::transform(key.begin(), key.end(), key.begin(), [](wchar_t c) { return std::towlower(c); });
+                if (!paths.insert(key).second || (entry.Existed && std::filesystem::file_size(path) != entry.Before.size()))
+                    throw std::runtime_error("Duplicate or changed material");
+                if (entry.Existed)
+                {
+                    std::ifstream input(path, std::ios::binary);
+                    const std::string bytes((std::istreambuf_iterator<char>(input)), {});
+                    if (!input.is_open() || input.bad() || bytes != entry.Before)
+                        throw std::runtime_error("Material changed before journal preparation");
+                }
+                else if (std::filesystem::exists(path)) throw std::runtime_error("New recovery target already exists");
+                data["Files"].push_back({{"Path", path.generic_string()}, {"Before", entry.Before}, {"After", entry.After}, {"Existed", entry.Existed}});
+            }
+            const auto journal = RecoveryRoot() / ("2_text_" + GenerateGuid() + ".json");
+            const std::string bytes = data.dump();
+            if (bytes.size() > 32u * 1024u * 1024u || std::filesystem::exists(journal))
+                throw std::runtime_error("Text recovery journal size or name conflict");
+            std::string error;
+            if (!WriteTextFileAtomic(journal, bytes, error)) throw std::runtime_error(error);
+            return journal;
+        }
+        catch (const std::exception& error)
+        {
+            ConsoleLog::Error("Material recovery preparation failed: " + std::string(error.what()));
+            return {};
+        }
+    }
+
+    bool AssetDatabase::RecoverAssetBundleMove(const std::filesystem::path& journal)
+    {
+        try
+        {
+            if (!IsLocalRecoveryPath(journal) || std::filesystem::canonical(journal.parent_path()) !=
+                std::filesystem::canonical(RecoveryRoot()) || journal.extension() != ".json" ||
+                std::filesystem::file_size(journal) > 32u * 1024u * 1024u)
+                throw std::runtime_error("Invalid recovery journal path or size");
+            std::ifstream input(journal);
+            nlohmann::json data;
+            input >> data;
+            input.close();
+            const bool legacy = data.at("Version") == 1;
+            if ((!legacy && data.at("Version") != 2) || data.at("Project") != std::filesystem::current_path().generic_string() ||
+                !data.at("Files").is_array() || data.at("Files").empty() || data.at("Files").size() > 3000)
+                throw std::runtime_error("Unsupported recovery journal");
+            const auto kind = data.value("Kind", std::string("Move"));
+            if (kind == "TextEdit" || kind == "ModelReimport")
+            {
+                if (legacy || data["Files"].size() > (kind == "ModelReimport" ? 256u : 2u))
+                    throw std::runtime_error("Invalid text recovery record");
+                std::vector<TextRecoveryEntry> entries;
+                std::set<std::wstring> paths;
+                auto readCurrent = [&](const TextRecoveryEntry& entry)
+                {
+                    if (!IsLocalRecoveryPath(entry.Path)) throw std::runtime_error("Unsafe recovery path");
+                    if (!entry.Existed && !std::filesystem::exists(entry.Path)) return std::string{};
+                    if (!IsLocalRecoveryPath(entry.Path) || std::filesystem::file_size(entry.Path) > 4u * 1024u * 1024u)
+                        throw std::runtime_error("Unsafe or oversized material recovery target");
+                    std::ifstream file(entry.Path, std::ios::binary);
+                    std::string current((std::istreambuf_iterator<char>(file)), {});
+                    if (!file.is_open() || file.bad() || (current != entry.After && (!entry.Existed || current != entry.Before)))
+                        throw std::runtime_error("Material recovery conflict; external changes preserved");
+                    return current;
+                };
+                // 모든 파일이 기록된 변경 전/후 상태 중 하나일 때만 복원한다.
+                // 복원 도중 종료돼도 이미 Before인 파일을 허용해 같은 기록으로 재시도할 수 있다.
+                for (const auto& file : data["Files"])
+                {
+                    TextRecoveryEntry entry{file.at("Path").get<std::string>(), file.at("Before").get<std::string>(), file.at("After").get<std::string>(), file.value("Existed", true)};
+                    const bool newMeta = kind == "ModelReimport" && !entry.Existed && entry.Path.extension() == ".meta"
+                        && GetAssetKind(GetAssetPathFromMetaPath(entry.Path)) == AssetKind::Material;
+                    if (!IsLocalRecoveryPath(entry.Path) || (GetAssetKind(entry.Path) != AssetKind::Material && !newMeta)
+                        || (!entry.Existed && (kind != "ModelReimport" || !entry.Before.empty() || entry.After.empty()))
+                        || entry.Before.size() > 4u * 1024u * 1024u || entry.After.size() > 4u * 1024u * 1024u)
+                        throw std::runtime_error("Invalid text recovery entry");
+                    auto key = std::filesystem::weakly_canonical(entry.Path).wstring();
+                    std::transform(key.begin(), key.end(), key.begin(), [](wchar_t c) { return std::towlower(c); });
+                    if (!paths.insert(key).second) throw std::runtime_error("Duplicate text recovery target");
+                    readCurrent(entry);
+                    entries.push_back(std::move(entry));
+                }
+                ValidateNewMaterialPairs(entries);
+                for (const auto& entry : entries)
+                    if (entry.Path.extension() == ".meta" && !std::any_of(entries.begin(), entries.end(), [&](const auto& candidate) {
+                        return !candidate.Existed && GetAssetKind(candidate.Path) == AssetKind::Material
+                            && GetMetaPath(candidate.Path) == entry.Path; }))
+                        throw std::runtime_error("New metadata has no matching material record");
+                for (auto it = entries.rbegin(); it != entries.rend(); ++it)
+                {
+                    if (!it->Existed)
+                    {
+                        if (!readCurrent(*it).empty())
+                        {
+                            // 내용 확인과 삭제 사이에 다른 프로세스가 파일을 교체하지 못하도록 같은 핸들을 사용한다.
+                            HANDLE handle = CreateFileW(it->Path.c_str(), GENERIC_READ | DELETE, 0, nullptr, OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+                            if (handle == INVALID_HANDLE_VALUE) throw std::runtime_error("New recovery file cannot be locked");
+                            struct Close { HANDLE Value; ~Close() { CloseHandle(Value); } } close{handle};
+                            LARGE_INTEGER size{};
+                            std::string bytes(it->After.size(), '\0');
+                            DWORD count = 0;
+                            if (!GetFileSizeEx(handle, &size) || size.QuadPart != static_cast<LONGLONG>(bytes.size())
+                                || !ReadFile(handle, bytes.data(), static_cast<DWORD>(bytes.size()), &count, nullptr)
+                                || count != bytes.size() || bytes != it->After)
+                                throw std::runtime_error("New file recovery conflict; external contents preserved");
+                            FILE_DISPOSITION_INFO disposition{TRUE};
+                            if (!SetFileInformationByHandle(handle, FileDispositionInfo, &disposition, sizeof(disposition)))
+                                throw std::runtime_error("New file rollback deletion failed");
+                        }
+                        continue;
+                    }
+                    if (readCurrent(*it) != it->Before)
+                    {
+                        std::string error;
+                        if (!WriteTextFileAtomic(it->Path, it->Before, error)) throw std::runtime_error(error);
+                    }
+                    if (!EnsureMetaFile(it->Path)) throw std::runtime_error("Material restored but metadata refresh failed");
+                }
+                MarkDirty();
+                return CompleteAssetRecoveryJournal(journal);
+            }
+            if (std::filesystem::file_size(journal) > 1024 * 1024)
+                throw std::runtime_error("Move recovery journal too large");
+            const bool backup = kind == "DeleteBackup";
+            if (!backup && kind != "Move") throw std::runtime_error("Unknown recovery kind");
+            struct RestoreFile { std::filesystem::path From, To; std::string Fingerprint; bool Moved; bool Merge = false; };
+            std::vector<RestoreFile> files;
+            std::set<std::filesystem::path> paths;
+            // 복구 전 전체 묶음을 확인한다. 원본과 목적지가 둘 다 있거나 내용이 바뀌면 아무것도 덮어쓰지 않는다.
+            for (const auto& entry : data.at("Files"))
+            {
+                RestoreFile file{entry.at("From").get<std::string>(), entry.at("To").get<std::string>(),
+                    entry.at("Fingerprint").get<std::string>(), false};
+                if (!IsLocalRecoveryPath(file.From) || !IsLocalRecoveryPath(file.To) ||
+                    !paths.insert(file.From.lexically_normal()).second || !paths.insert(file.To.lexically_normal()).second ||
+                    file.Fingerprint.empty())
+                    throw std::runtime_error("Unsafe or incomplete recovery record");
+                const bool sourceExists = std::filesystem::exists(file.From);
+                file.Moved = std::filesystem::exists(file.To);
+                if (!sourceExists && !file.Moved) throw std::runtime_error("Recovery conflict: both paths are missing");
+                if (sourceExists && file.Moved)
+                {
+                    if (!backup || RecoveryFingerprint(file.To, legacy) != file.Fingerprint)
+                        throw std::runtime_error("Recovery conflict: both paths exist");
+                    if (!legacy && entry.at("Directory").get<bool>() && std::filesystem::is_directory(file.From))
+                    {
+                        PlanPartialDirectoryRecovery(file.From, file.To);
+                        file.Merge = true;
+                    }
+                    // 삭제 전 종료되었거나 일부가 이미 복원되었다. 일치하는 원본은 유지하고 백업도 덮어쓰지 않는다.
+                    file.Moved = false;
+                }
+                const auto& current = file.Moved ? file.To : file.From;
+                if (std::filesystem::is_directory(current) != entry.at("Directory").get<bool>() ||
+                    (!file.Merge && RecoveryFingerprint(current, legacy) != file.Fingerprint))
+                    throw std::runtime_error("Recovery content changed; preserve current files");
+                files.push_back(std::move(file));
+            }
+            for (auto it = files.rbegin(); it != files.rend(); ++it)
+            {
+                if (it->Merge)
+                {
+                    RestorePartialDirectory(it->From, it->To, it->Fingerprint);
+                    continue;
+                }
+                if (!it->Moved) continue;
+                if (std::filesystem::exists(it->From) || RecoveryFingerprint(it->To, legacy) != it->Fingerprint)
+                    throw std::runtime_error("Recovery files changed after validation");
+                std::filesystem::create_directories(it->From.parent_path());
+                std::filesystem::rename(it->To, it->From);
+            }
+            if (!CompleteAssetRecoveryJournal(journal)) return false;
+            MarkDirty(s_LastScanRoot);
+            ConsoleLog::Info("Interrupted asset move restored: " + journal.string());
+            return true;
+        }
+        catch (const std::exception& error)
+        {
+            MarkDirty(s_LastScanRoot);
+            ConsoleLog::Error("Recovery stopped; journal retained: " + journal.string() + ": " + error.what());
+            return false;
+        }
+    }
+
     bool AssetDatabase::MoveAsset(const std::filesystem::path& from, const std::filesystem::path& to)
     {
         std::error_code ec;
@@ -1545,25 +2745,12 @@ namespace CCEngine
         if (ec)
             return false;
 
-        auto fromMeta = GetMetaPath(from);
         auto toMeta = GetMetaPath(to);
 
         // 에셋 이동은 파일과 meta를 한 묶음으로 처리한다.
         // 그래야 씬과 프리팹이 들고 있는 GUID가 이름 변경 뒤에도 그대로 이어진다.
-        std::filesystem::rename(from, to, ec);
-        if (ec)
+        if (!MoveAssetBundleFiles(from, to))
             return false;
-
-        if (std::filesystem::exists(fromMeta, ec) && !ec)
-        {
-            std::filesystem::rename(fromMeta, toMeta, ec);
-            if (ec)
-            {
-                std::error_code rollbackEc;
-                std::filesystem::rename(to, from, rollbackEc);
-                return false;
-            }
-        }
 
         AssetMetadata movedMetadata;
         if (ReadMetaFile(toMeta, movedMetadata) && !movedMetadata.Guid.empty())
@@ -1595,6 +2782,12 @@ namespace CCEngine
     bool AssetDatabase::DeleteAsset(const std::filesystem::path& assetPath)
     {
         std::error_code ec;
+        const bool generated = std::filesystem::exists(GetGeneratedRecordPath(assetPath), ec);
+        if (ec || generated)
+        {
+            ConsoleLog::Warning("Permanent delete refused for generated asset; use recoverable Asset Browser deletion.");
+            return false;
+        }
         if (GetAssetKind(assetPath) == AssetKind::Unknown || !std::filesystem::exists(assetPath, ec) || ec)
             return false;
 
@@ -1620,6 +2813,34 @@ namespace CCEngine
             return false;
 
         auto metaPath = GetMetaPath(assetPath);
+
+        const bool hasGeneratedRecord = std::filesystem::exists(GetGeneratedRecordPath(assetPath), ec);
+        if (ec) return false;
+        if (isRegularFile && hasGeneratedRecord)
+        {
+            // 휴지통 호출을 파일마다 나누면 일부만 삭제될 수 있다. 묶음을 폴더 하나로 전달한다.
+            // 생성 이력 내용은 바꾸지 않아 이름 변경 후에도 소유권을 임의로 재승인하지 않는다.
+            const auto staging = assetPath.parent_path() /
+                (".ccrecycle_" + std::to_string(std::random_device{}()));
+            if (!std::filesystem::create_directory(staging, ec) || ec) return false;
+            const auto stagedAsset = staging / assetPath.filename();
+            if (!MoveAssetBundleFiles(assetPath, stagedAsset))
+            {
+                std::filesystem::remove(staging, ec);
+                return false;
+            }
+            if (!MovePathToRecycleBin(staging))
+            {
+                if (!MoveAssetBundleFiles(stagedAsset, assetPath))
+                    ConsoleLog::Error("Recycle recovery required; preserve folder: " + staging.string());
+                std::filesystem::remove(staging, ec);
+                MarkDirty(s_LastScanRoot);
+                return false;
+            }
+            UnregisterMetadataForPath(assetPath);
+            MarkDirty(s_LastScanRoot);
+            return true;
+        }
 
         // 삭제는 즉시 제거하지 않고 OS 휴지통으로 보낸다.
         // 파일과 sidecar meta를 함께 처리해야 복구했을 때 GUID가 그대로 살아난다.

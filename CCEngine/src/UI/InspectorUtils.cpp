@@ -6,6 +6,8 @@
 #include "Core/AssetDatabase.h"
 #include "Core/ConsoleLog.h"
 #include "Scripting/ScriptMetadata.h"
+#include "Scripting/ScriptEngine.h"
+#include "Scene/Scene.h"
 #include "Utils/PlatformUtils.h"
 #include "UI/Button.h"
 #include "UI/InspectorPanel.h"
@@ -719,10 +721,22 @@ namespace CCEngine {
                 return std::to_string(value.x) + "," + std::to_string(value.y) + "," + std::to_string(value.z);
             }
 
-            void SetScriptFieldValue(Entity entity, const ScriptFieldInfo& field, const std::string& value)
+            bool SetScriptFieldValue(Entity entity, const ScriptFieldInfo& field, const std::string& value)
             {
-                if (entity && entity.HasComponent<ScriptComponent>())
-                    entity.GetComponent<ScriptComponent>().FieldOverrides[field.Name] = value;
+                if (!entity || !entity.HasComponent<ScriptComponent>() || field.ReadOnly || field.Display == ScriptFieldDisplay::ReadOnly)
+                    return false;
+                auto& script = entity.GetComponent<ScriptComponent>();
+                if (entity.GetScene()->GetState() == SceneState::Play && script.RuntimeInstanceCreated)
+                {
+                    if (!ScriptEngine::SetInstanceField(static_cast<uint32_t>((entt::entity)entity), field.Name, value))
+                    {
+                        ConsoleLog::Warning("Script field edit was not applied: " + script.ClassName + "." + field.Name + ". Previous Inspector value preserved.");
+                        return false;
+                    }
+                }
+                // managed 반영 성공 후에만 Inspector 값을 갱신한다. 비활성 객체는 생성 시 이 값을 주입한다.
+                script.FieldOverrides[field.Name] = value;
+                return true;
             }
         }
 
@@ -2525,7 +2539,8 @@ namespace CCEngine {
                                             GetScriptFieldValue(component, field) == "True" ||
                                             GetScriptFieldValue(component, field) == "1";
                                         bool newValue = !oldValue;
-                                        component.FieldOverrides[field.Name] = newValue ? "true" : "false";
+                                        if (!SetScriptFieldValue(entity, field, newValue ? "true" : "false"))
+                                            return;
                                         toggle->SetText(field.Name + ": " + (newValue ? "On" : "Off"));
                                         toggle->SetActive(newValue);
                                     });
@@ -2542,8 +2557,7 @@ namespace CCEngine {
                                     },
                                     [entity, field](DirectX::XMFLOAT3 value) mutable
                                     {
-                                        if (entity && entity.HasComponent<ScriptComponent>())
-                                            entity.GetComponent<ScriptComponent>().FieldOverrides[field.Name] = FromFloat3(value);
+                                        SetScriptFieldValue(entity, field, FromFloat3(value));
                                     });
                                 break;
                             default:

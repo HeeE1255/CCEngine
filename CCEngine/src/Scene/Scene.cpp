@@ -6,6 +6,8 @@
 #include "Scripting/ScriptEngine.h"
 #include "Physics/PhysicsWorld3D.h"
 #include "Animation/AvatarAsset.h"
+#include "Animation/AnimatorIK.h"
+#include "Audio/AudioRuntime.h"
 #include "Core/AssetDatabase.h"
 #include "Core/ConsoleLog.h"
 #include <box2d/box2d.h>
@@ -24,6 +26,76 @@ namespace CCEngine
 {
     namespace
     {
+        bool PhysicsWorldMatrix(entt::registry& registry, entt::entity entity, DirectX::XMMATRIX& world,
+            const PhysicsWorld3D* physics = nullptr)
+        {
+            using namespace DirectX;
+            world = XMMatrixIdentity();
+            size_t remaining = registry.view<RelationshipComponent>().size() + 1;
+            while (entity != entt::null)
+            {
+                if (remaining-- == 0 || !registry.valid(entity) || !registry.all_of<TransformComponent>(entity)) return false;
+                PhysicsWorld3D::BodyState body;
+                if (physics && physics->GetBodyState(static_cast<uint32_t>(entity), body) && body.Enabled
+                    && body.Type == PhysicsWorld3D::BodyType::Dynamic)
+                {
+                    // 부모/자식의 ECS 저장 순서 대신 같은 물리 스텝의 부모 결과를 사용한다.
+                    world *= XMMatrixScaling(body.Scale.x, body.Scale.y, body.Scale.z)
+                        * XMMatrixRotationRollPitchYaw(body.Rotation.x, body.Rotation.y, body.Rotation.z)
+                        * XMMatrixTranslation(body.Position.x, body.Position.y, body.Position.z);
+                    return true;
+                }
+                const auto& t = registry.get<TransformComponent>(entity);
+                const auto q = XMLoadFloat4(&t.QuaternionRotation);
+                const float length = XMVectorGetX(XMVector4LengthSq(q));
+                if (!std::isfinite(length) || std::abs(length - 1.0f) > 0.001f) return false;
+                // 렌더링과 같은 로컬 SRT * 부모 월드 순서를 사용한다. 잘못된 부모/순환을 재귀로 따라가지 않는다.
+                world *= XMMatrixScaling(t.Scale.x, t.Scale.y, t.Scale.z)
+                    * XMMatrixRotationQuaternion(q) * XMMatrixTranslation(t.Translation.x, t.Translation.y, t.Translation.z);
+                if (!registry.all_of<RelationshipComponent>(entity)) break;
+                entity = registry.get<RelationshipComponent>(entity).Parent;
+            }
+            return true;
+        }
+
+        bool PhysicsDecompose(DirectX::FXMMATRIX matrix, DirectX::XMFLOAT3& position, DirectX::XMFLOAT3& rotation,
+            DirectX::XMFLOAT3& scale, DirectX::XMFLOAT4& quaternion)
+        {
+            using namespace DirectX;
+            XMFLOAT4X4 original;
+            XMStoreFloat4x4(&original, matrix);
+            for (const auto& row : original.m)
+                for (float value : row) if (!std::isfinite(value)) return false;
+            XMVECTOR s, q, p;
+            if (!XMMatrixDecompose(&s, &q, &p, matrix)) return false;
+            XMStoreFloat3(&scale, s);
+            if (std::abs(scale.x) < 1e-6f || std::abs(scale.y) < 1e-6f || std::abs(scale.z) < 1e-6f) return false;
+            q = XMQuaternionNormalize(q);
+            XMFLOAT4X4 rebuilt;
+            XMStoreFloat4x4(&rebuilt, XMMatrixScalingFromVector(s) * XMMatrixRotationQuaternion(q) * XMMatrixTranslationFromVector(p));
+            // 비균일 부모 축척과 자식 회전은 전단을 만들 수 있다. SRT로 근사해 다른 형상으로 충돌시키지 않는다.
+            for (size_t row = 0; row < 4; ++row)
+                for (size_t column = 0; column < 4; ++column)
+                    if (!std::isfinite(rebuilt.m[row][column]) || std::abs(original.m[row][column] - rebuilt.m[row][column])
+                        > 1e-4f * (std::max)(1.0f, std::abs(original.m[row][column]))) return false;
+            XMStoreFloat3(&position, p);
+            XMStoreFloat4(&quaternion, q);
+            XMFLOAT4X4 r;
+            XMStoreFloat4x4(&r, XMMatrixRotationQuaternion(q));
+            rotation.x = std::asin(std::clamp(-r._32, -1.0f, 1.0f));
+            if (std::abs(std::cos(rotation.x)) > 1e-5f)
+            {
+                rotation.y = std::atan2(r._31, r._33);
+                rotation.z = std::atan2(r._12, r._22);
+            }
+            else
+            {
+                rotation.y = std::atan2(-r._13, r._11);
+                rotation.z = 0;
+            }
+            return true;
+        }
+
         bool EntityNameExists(Scene* scene, const std::string& name)
         {
             auto view = scene->GetRegistry().view<TagComponent>();
@@ -337,22 +409,17 @@ namespace CCEngine
             return AnimationClip::LoadShared(sourcePath, static_cast<uint32_t>((std::max)(0, clipIndex)));
         }
 
-        float ResolveStateSampleTime(const AnimatorComponent::State& state, const AnimationClip& clip, float stateTimeSeconds)
+        void ResolveStateSampleRange(const AnimatorComponent::State& state, const AnimationClip& clip, float& outStart, float& outEnd);
+
+        float ResolveStateSampleTime(const AnimatorComponent::State& state, const AnimationClip& clip, float stateTimeSeconds, bool preview = false)
         {
-            float duration = clip.GetDurationSeconds();
-            if (duration <= 0.0f)
-                return 0.0f;
-
-            float start = 0.0f;
-            float end = duration;
-            if (state.ImportSettings.UseCustomRange)
-            {
-                start = std::clamp(state.ImportSettings.StartSeconds, 0.0f, duration);
-                end = std::clamp(state.ImportSettings.EndSeconds, start, duration);
-            }
-
-            const float range = (std::max)(0.0001f, end - start);
-            float localTime = state.Loop ? std::fmod(stateTimeSeconds, range) : (std::min)(stateTimeSeconds, range);
+            float start, end;
+            ResolveStateSampleRange(state, clip, start, end);
+            const float range = end - start;
+            if (range <= 0.000001f) return start;
+            if (!std::isfinite(stateTimeSeconds)) stateTimeSeconds = 0.0f;
+            float localTime = state.Loop && !preview ? std::fmod(stateTimeSeconds, range) : std::clamp(stateTimeSeconds, 0.0f, range);
+            if (localTime < 0.0f) localTime += range;
             return start + localTime;
         }
 
@@ -360,11 +427,44 @@ namespace CCEngine
         {
             float duration = clip.GetDurationSeconds();
             outStart = 0.0f;
-            outEnd = (std::max)(0.0f, duration);
+            duration = std::isfinite(duration) ? (std::max)(0.0f, duration) : 0.0f;
+            outEnd = duration;
             if (state.ImportSettings.UseCustomRange)
             {
-                outStart = std::clamp(state.ImportSettings.StartSeconds, 0.0f, duration);
-                outEnd = std::clamp(state.ImportSettings.EndSeconds, outStart, duration);
+                outStart = std::isfinite(state.ImportSettings.StartSeconds)
+                    ? std::clamp(state.ImportSettings.StartSeconds, 0.0f, duration) : 0.0f;
+                const float end = state.ImportSettings.EndSeconds;
+                outEnd = std::isfinite(end) && end > 0.0f ? std::clamp(end, outStart, duration) : duration;
+            }
+        }
+
+        void CorrectLoopPose(const BoneAnimChannel& channel, float startTicks, float endTicks,
+            float phase, bool preserveRootMotion, BonePose& sample)
+        {
+            BonePose start, end;
+            channel.UpdateLocalTransform(startTicks, start.Translation, start.Rotation, start.Scale);
+            channel.UpdateLocalTransform(endTicks, end.Translation, end.Rotation, end.Scale);
+            // 잘라낸 구간의 끝-시작 오차를 한 주기에 분산한다. 키 없는 속성은 만들지 않아 Write Defaults Off를 유지한다.
+            const auto correct = [phase](DirectX::XMFLOAT3& value, const DirectX::XMFLOAT3& first, const DirectX::XMFLOAT3& last) {
+                value.x += (first.x - last.x) * phase;
+                value.y += (first.y - last.y) * phase;
+                value.z += (first.z - last.z) * phase;
+            };
+            if (sample.HasTranslation && !preserveRootMotion) correct(sample.Translation, start.Translation, end.Translation);
+            if (sample.HasScale) correct(sample.Scale, start.Scale, end.Scale);
+            if (sample.HasRotation && !preserveRootMotion)
+            {
+                const auto normalized = [](const DirectX::XMFLOAT4& rotation) {
+                    const auto q = DirectX::XMLoadFloat4(&rotation);
+                    const float length = DirectX::XMVectorGetX(DirectX::XMVector4LengthSq(q));
+                    return std::isfinite(length) && length > 0.00000001f
+                        ? DirectX::XMQuaternionNormalize(q) : DirectX::XMQuaternionIdentity();
+                };
+                // DirectX의 Multiply(a,b)는 b*a다. 끝 자세에 보정을 곱하면 시작 자세가 되도록 순서를 맞춘다.
+                const auto delta = DirectX::XMQuaternionMultiply(DirectX::XMQuaternionInverse(normalized(end.Rotation)), normalized(start.Rotation));
+                const auto correction = DirectX::XMQuaternionSlerp(DirectX::XMQuaternionIdentity(), delta, phase);
+                DirectX::XMStoreFloat4(&sample.Rotation, DirectX::XMQuaternionNormalize(
+                    DirectX::XMQuaternionMultiply(normalized(sample.Rotation), correction)));
             }
         }
 
@@ -428,12 +528,18 @@ namespace CCEngine
             float weight,
             const RetargetContext* retarget,
             std::unordered_map<std::string, BonePose>& pose,
-            float& accumulatedWeight)
+            float& accumulatedWeight, const std::string& motionRoot, bool preview)
         {
             if (!clip || weight <= 0.0001f)
                 return;
 
-            const float sampleTicks = ResolveStateSampleTime(state, *clip, stateTimeSeconds) * clip->GetTicksPerSecond();
+            const float sampleSeconds = ResolveStateSampleTime(state, *clip, stateTimeSeconds, preview);
+            const float ticksPerSecond = clip->GetTicksPerSecond();
+            const float sampleTicks = sampleSeconds * ticksPerSecond;
+            float start, end;
+            ResolveStateSampleRange(state, *clip, start, end);
+            const bool loopPose = state.Loop && state.ImportSettings.LoopPose && end - start > 0.000001f;
+            const float phase = loopPose ? std::clamp((sampleSeconds - start) / (end - start), 0.0f, 1.0f) : 0.0f;
             const float alpha = weight / (accumulatedWeight + weight);
 
             for (const auto& [boneName, channel] : clip->GetChannels())
@@ -459,6 +565,9 @@ namespace CCEngine
                 sample.HasRotation = !channel.RotationKeys.empty();
                 sample.HasScale = !channel.ScaleKeys.empty();
                 channel.UpdateLocalTransform(sampleTicks, sample.Translation, sample.Rotation, sample.Scale);
+                if (loopPose)
+                    CorrectLoopPose(channel, start * ticksPerSecond, end * ticksPerSecond, phase,
+                        !motionRoot.empty() && boneName == motionRoot, sample);
                 if (retarget && sample.HasRotation && !resolvedHumanBone.empty())
                 {
                     auto offsetIt = retarget->HumanRotationOffsets.find(resolvedHumanBone);
@@ -547,10 +656,15 @@ namespace CCEngine
             const ModelComponent& model,
             const AnimatorComponent::State& state,
             float stateTimeSeconds,
-            const RetargetContext* retarget)
+            const RetargetContext* retarget, bool preview = false)
         {
             std::unordered_map<std::string, BonePose> pose;
             float accumulatedWeight = 0.0f;
+            // 루트 이동 추출은 원본 샘플을 계속 사용한다. 포즈 보정으로 전진/회전 이동량을 상쇄하지 않는다.
+            const std::string motionRoot = animator.ApplyRootMotion || state.ApplyRootMotion
+                ? (animator.RetargetToHumanoid
+                    ? ResolveSourceAvatarBone(animator, animator.HumanoidRootBone.empty() ? "Hips" : animator.HumanoidRootBone)
+                    : animator.HumanoidRootBone) : std::string{};
             if (state.Motion == AnimatorComponent::State::MotionType::BlendTree)
             {
                 // Blend Tree는 파라미터를 읽어 여러 클립의 비율을 정하고, 같은 본 이름끼리 포즈를 섞는다.
@@ -561,12 +675,12 @@ namespace CCEngine
                 for (const auto& [clipIndex, weight] : ResolveBlendTreeWeights(animator, state))
                 {
                     auto clip = AnimationClip::LoadShared(sourcePath, static_cast<uint32_t>((std::max)(0, clipIndex)));
-                    AddClipPoseSample(clip, state, stateTimeSeconds, weight, retarget, pose, accumulatedWeight);
+                    AddClipPoseSample(clip, state, stateTimeSeconds, weight, retarget, pose, accumulatedWeight, motionRoot, preview);
                 }
             }
             else if (state.Motion == AnimatorComponent::State::MotionType::Clip)
             {
-                AddClipPoseSample(LoadAnimatorStateClip(animator, model, state), state, stateTimeSeconds, 1.0f, retarget, pose, accumulatedWeight);
+                AddClipPoseSample(LoadAnimatorStateClip(animator, model, state), state, stateTimeSeconds, 1.0f, retarget, pose, accumulatedWeight, motionRoot, preview);
             }
             return pose;
         }
@@ -577,7 +691,10 @@ namespace CCEngine
                 (!node.Path.empty() && std::find(layer.MaskBoneNames.begin(), layer.MaskBoneNames.end(), node.Path) != layer.MaskBoneNames.end());
             const bool nowInside = insideMask || explicitBone || (!layer.MaskRootBone.empty() && (node.Name == layer.MaskRootBone || node.Path == layer.MaskRootBone));
             if (nowInside)
+            {
                 outBones.insert(node.Name);
+                if (!node.Path.empty()) outBones.insert(node.Path);
+            }
             for (const auto& child : node.Children)
                 CollectMaskBoneNames(child, layer, nowInside, outBones);
         }
@@ -591,8 +708,67 @@ namespace CCEngine
             return maskCache.find(boneName) != maskCache.end();
         }
 
-        void ApplyLayerPose(std::unordered_map<std::string, BonePose>& finalPose, const std::unordered_map<std::string, BonePose>& layerPose, const AnimatorComponent::Layer& layer, const Model& model)
+        void CollectLayerReferencePose(const ModelNode& node, std::unordered_map<std::string, BonePose>& referencePose)
         {
+            BonePose pose;
+            pose.Translation = node.Translation;
+            pose.Rotation = node.Rotation;
+            pose.Scale = node.Scale;
+            pose.HasTranslation = pose.HasRotation = pose.HasScale = true;
+            referencePose.emplace(node.Name, pose);
+            for (const auto& child : node.Children)
+                CollectLayerReferencePose(child, referencePose);
+        }
+
+        DirectX::XMVECTOR NormalizeLayerRotation(const DirectX::XMFLOAT4& rotation)
+        {
+            const auto value = DirectX::XMLoadFloat4(&rotation);
+            const float lengthSquared = DirectX::XMVectorGetX(DirectX::XMVector4LengthSq(value));
+            return std::isfinite(lengthSquared) && lengthSquared > 0.00000001f
+                ? DirectX::XMQuaternionNormalize(value) : DirectX::XMQuaternionIdentity();
+        }
+
+        void AddLayerPose(BonePose& target, const BonePose& sample, const BonePose& reference, float weight)
+        {
+            // 알파의 기준은 대상 모델의 로컬 bind pose다. 절대 위치를 더하면 레이어마다
+            // 뼈 길이까지 누적되므로 위치는 차이, 회전은 상대 회전, 스케일은 비율로 적용한다.
+            if (sample.HasTranslation)
+            {
+                target.Translation.x += (sample.Translation.x - reference.Translation.x) * weight;
+                target.Translation.y += (sample.Translation.y - reference.Translation.y) * weight;
+                target.Translation.z += (sample.Translation.z - reference.Translation.z) * weight;
+            }
+            if (sample.HasRotation)
+            {
+                const auto baseRotation = NormalizeLayerRotation(reference.Rotation);
+                const auto sampleRotation = NormalizeLayerRotation(sample.Rotation);
+                // XMQuaternionMultiply(a,b)는 b*a다. target==reference, weight==1이면 sample을 복원한다.
+                const auto delta = DirectX::XMQuaternionNormalize(DirectX::XMQuaternionMultiply(
+                    sampleRotation, DirectX::XMQuaternionInverse(baseRotation)));
+                const auto weightedDelta = DirectX::XMQuaternionSlerp(DirectX::XMQuaternionIdentity(), delta, weight);
+                DirectX::XMStoreFloat4(&target.Rotation, DirectX::XMQuaternionNormalize(
+                    DirectX::XMQuaternionMultiply(weightedDelta, NormalizeLayerRotation(target.Rotation))));
+            }
+            if (sample.HasScale)
+            {
+                auto addScale = [weight](float current, float value, float baseline)
+                {
+                    // 0 스케일 기준에서는 비율이 정의되지 않는다. 유한한 차이 방식으로 전환한다.
+                    return std::abs(baseline) > 0.000001f
+                        ? current * (1.0f + (value / baseline - 1.0f) * weight)
+                        : current + (value - baseline) * weight;
+                };
+                target.Scale.x = addScale(target.Scale.x, sample.Scale.x, reference.Scale.x);
+                target.Scale.y = addScale(target.Scale.y, sample.Scale.y, reference.Scale.y);
+                target.Scale.z = addScale(target.Scale.z, sample.Scale.z, reference.Scale.z);
+            }
+        }
+
+        void ApplyLayerPose(std::unordered_map<std::string, BonePose>& finalPose, const std::unordered_map<std::string, BonePose>& layerPose,
+            const AnimatorComponent::Layer& layer, const Model& model, const std::unordered_map<std::string, BonePose>& referencePose)
+        {
+            if (!std::isfinite(layer.Weight))
+                return;
             const float layerWeight = std::clamp(layer.Weight, 0.0f, 1.0f);
             if (layerWeight <= 0.0001f)
                 return;
@@ -602,13 +778,82 @@ namespace CCEngine
             {
                 if (!LayerAllowsBone(layer, model, boneName, maskCache))
                     continue;
+                const auto reference = referencePose.find(boneName);
+                if (reference == referencePose.end())
+                    continue;
+                auto& target = finalPose[boneName];
+                // 이 레이어가 처음 쓰는 채널도 기준 포즈에서 시작해야 Weight가 1로 무시되지 않는다.
+                // 키가 없는 채널은 건드리지 않아 Write Defaults Off의 미기록 채널까지 덮지 않는다.
+                if (pose.HasTranslation && !target.HasTranslation)
+                {
+                    target.Translation = reference->second.Translation;
+                    target.HasTranslation = true;
+                }
+                if (pose.HasRotation && !target.HasRotation)
+                {
+                    target.Rotation = reference->second.Rotation;
+                    target.HasRotation = true;
+                }
+                if (pose.HasScale && !target.HasScale)
+                {
+                    target.Scale = reference->second.Scale;
+                    target.HasScale = true;
+                }
                 // 아래 레이어가 나중에 적용되므로 같은 본을 다시 쓰면 아래 레이어가 우선한다.
                 // Weight는 그 우선권을 얼마나 강하게 적용할지 정하는 값이다.
-                BlendBonePose(finalPose[boneName], pose, layerWeight);
+                if (layer.Blending == AnimatorComponent::Layer::BlendMode::Additive)
+                    AddLayerPose(target, pose, reference->second, layerWeight);
+                else
+                    BlendBonePose(target, pose, layerWeight);
             }
         }
 
-        std::unordered_map<std::string, BonePose> EvaluateAnimatorLayeredPose(AnimatorComponent& animator, const ModelComponent& modelComponent)
+        void ApplyAnimatorIKTargets(const AnimatorComponent& animator, const ModelComponent& model,
+            const AnimatorComponent::Layer& layer, const AnimatorIKTargets& targets, std::unordered_map<std::string, BonePose>& pose)
+        {
+            if (std::none_of(targets.begin(), targets.end(), [](const auto& goal) { return goal.Weight > 0.0f || goal.RotationWeight > 0.0f; })) return;
+            static const std::array<std::array<const char*, 3>, 4> humanChains{{
+                { "LeftUpperArm", "LeftLowerArm", "LeftHand" }, { "RightUpperArm", "RightLowerArm", "RightHand" },
+                { "LeftUpperLeg", "LeftLowerLeg", "LeftFoot" }, { "RightUpperLeg", "RightLowerLeg", "RightFoot" }
+            }};
+            auto warn = [&](const std::string& message)
+            {
+                // 동일 리그 오류로 매 프레임 로그를 채우지 않는다. 진단 키 개수도 제한한다.
+                static std::unordered_set<std::string> reported;
+                const std::string key = model.TargetModel->GetFilePath() + ": " + message;
+                if (reported.size() < 128 && reported.insert(key).second)
+                    ConsoleLog::Warning("Animator IK skipped: " + key);
+            };
+            AvatarAsset avatar;
+            if (!LoadAnimatorAvatar(animator.AvatarGuid, animator.AvatarPath, avatar))
+            { warn("assign a target Avatar with limb mappings"); return; }
+            std::unordered_set<std::string> mask;
+            for (size_t goal = 0; goal < targets.size(); ++goal)
+            {
+                if (targets[goal].Weight <= 0.0f && targets[goal].RotationWeight <= 0.0f) continue;
+                std::array<std::string, 3> chain;
+                bool mapped = true;
+                for (size_t bone = targets[goal].Weight > 0.0f ? 0 : 2; bone < chain.size(); ++bone)
+                    mapped = AvatarAsset::ResolveSourceBone(avatar, humanChains[goal][bone], &model, chain[bone]) && mapped;
+                if (!mapped) { warn(std::string(humanChains[goal][2]) + " mapping is incomplete"); continue; }
+                if (!LayerAllowsBone(layer, *model.TargetModel, chain[2], mask)) continue;
+                auto target = targets[goal];
+                target.Weight *= std::clamp(layer.Weight, 0.0f, 1.0f);
+                target.RotationWeight *= std::clamp(layer.Weight, 0.0f, 1.0f);
+                std::string error;
+                if (target.Weight > 0.0f
+                    && LayerAllowsBone(layer, *model.TargetModel, chain[0], mask)
+                    && LayerAllowsBone(layer, *model.TargetModel, chain[1], mask)
+                    && !SolveTwoBoneIK(model.TargetModel->GetRootNode(), chain, target, pose, error))
+                    warn(std::string(humanChains[goal][2]) + ": " + error);
+                if (target.RotationWeight > 0.0f
+                    && !SolveIKRotation(model.TargetModel->GetRootNode(), chain[2], target, pose, error))
+                    warn(std::string(humanChains[goal][2]) + ": " + error);
+            }
+        }
+
+        std::unordered_map<std::string, BonePose> EvaluateAnimatorLayeredPose(AnimatorComponent& animator, const ModelComponent& modelComponent,
+            entt::entity owner, bool runtime)
         {
             std::unordered_map<std::string, BonePose> finalPose;
             if (!modelComponent.TargetModel)
@@ -616,9 +861,12 @@ namespace CCEngine
 
             const std::unique_ptr<RetargetContext> retarget = BuildRetargetContext(animator, modelComponent);
             const RetargetContext* retargetContext = retarget.get();
+            std::unordered_map<std::string, BonePose> referencePose;
+            CollectLayerReferencePose(modelComponent.TargetModel->GetRootNode(), referencePose);
 
-            for (auto& layer : animator.Layers)
+            for (size_t layerIndex = 0; layerIndex < animator.Layers.size(); ++layerIndex)
             {
+                auto& layer = animator.Layers[layerIndex];
                 if (layer.Exited || layer.Weight <= 0.0001f || layer.ActiveStateIndex < 0 || layer.ActiveStateIndex >= static_cast<int>(layer.States.size()))
                     continue;
 
@@ -633,7 +881,15 @@ namespace CCEngine
                     layerPose = std::move(previousPose);
                 }
 
-                ApplyLayerPose(finalPose, layerPose, layer, *modelComponent.TargetModel);
+                ApplyLayerPose(finalPose, layerPose, layer, *modelComponent.TargetModel, referencePose);
+                // 렌더 패스마다 호출하지 않고 레이어 평가에서 한 번 호출한다. 다음 레이어 전에
+                // 실행해야 이후 IK 목표 계산을 붙여도 아래 레이어 우선순위를 유지할 수 있다.
+                if (runtime && layer.IKPass)
+                {
+                    AnimatorIKTargets targets{};
+                    ScriptEngine::InvokeAnimatorIK(static_cast<uint32_t>(owner), static_cast<int>(layerIndex), targets.data());
+                    ApplyAnimatorIKTargets(animator, modelComponent, layer, targets, finalPose);
+                }
             }
             return finalPose;
         }
@@ -681,22 +937,42 @@ namespace CCEngine
             return scene->FindEntityByName(path);
         }
 
-        void ApplyAnimatorPropertyTrack(Scene* scene, entt::entity owner, const AnimatorComponent::State::PropertyTrack& track, float stateTimeSeconds)
+        void ApplyAnimatorPropertyTrack(Scene* scene, entt::entity owner, const AnimatorComponent::State::PropertyTrack& track,
+            const AnimatorComponent::Layer& layer, float sampleTime, bool wrapped, std::unordered_set<DirectX::XMFLOAT3*>& written)
         {
             Entity target = ResolvePropertyTrackTarget(scene, owner, track.EntityPath);
             if (!target || track.Keys.empty())
                 return;
 
-            const DirectX::XMFLOAT4 value = EvaluatePropertyKeys(track.Keys, stateTimeSeconds);
+            const DirectX::XMFLOAT4 value = EvaluatePropertyKeys(track.Keys, sampleTime);
             if (track.ComponentName == "Transform" && target.HasComponent<TransformComponent>())
             {
                 auto& transform = target.GetComponent<TransformComponent>();
+                // 이전 프레임에 더한 값을 다시 누적하지 않도록 같은 평가에서 쓴 채널만 합성한다.
+                auto apply = [&](DirectX::XMFLOAT3& channel)
+                {
+                    if (written.insert(&channel).second)
+                    {
+                        channel = { value.x, value.y, value.z };
+                        return;
+                    }
+                    const auto& first = track.Keys.front().Value;
+                    const bool additive = layer.Blending == AnimatorComponent::Layer::BlendMode::Additive;
+                    const float w = std::clamp(layer.Weight, 0.0f, 1.0f);
+                    channel.x += (value.x - (additive ? first.x : channel.x)) * w;
+                    channel.y += (value.y - (additive ? first.y : channel.y)) * w;
+                    channel.z += (value.z - (additive ? first.z : channel.z)) * w;
+                };
                 if (track.PropertyName == "Position" || track.PropertyName == "Translation")
-                    transform.Translation = { value.x, value.y, value.z };
+                    apply(transform.Translation);
                 else if (track.PropertyName == "Rotation")
-                    transform.Rotation = { value.x, value.y, value.z };
+                {
+                    apply(transform.Rotation);
+                    DirectX::XMStoreFloat4(&transform.QuaternionRotation, DirectX::XMQuaternionRotationRollPitchYaw(
+                        transform.Rotation.x, transform.Rotation.y, transform.Rotation.z));
+                }
                 else if (track.PropertyName == "Scale")
-                    transform.Scale = { value.x, value.y, value.z };
+                    apply(transform.Scale);
                 return;
             }
 
@@ -754,6 +1030,15 @@ namespace CCEngine
                     audio.Pitch = (std::max)(0.01f, value.x);
                 else if (track.PropertyName == "PlayTrigger")
                 {
+                    // 마지막 키가 클립 길이와 같으면 나머지 연산으로는 그 시각을 샘플링할 수 없다.
+                    // 경계를 넘긴 프레임은 마지막 값과 새 주기 값을 순서대로 처리한다.
+                    if (wrapped)
+                    {
+                        const float endSignal = track.Keys.back().Value.x;
+                        if (audio.RuntimeLastPlaySignal < 0.5f && endSignal >= 0.5f)
+                            audio.RuntimePlayRequested = true;
+                        audio.RuntimeLastPlaySignal = endSignal;
+                    }
                     const bool risingEdge = audio.RuntimeLastPlaySignal < 0.5f && value.x >= 0.5f;
                     // Trigger 키프레임은 값 자체가 아니라 "눌린 순간"이 중요하다.
                     // 1 상태를 매 프레임 재생으로 해석하면 같은 사운드가 프레임마다 다시 시작되므로 0->1 변화만 요청으로 남긴다.
@@ -763,8 +1048,9 @@ namespace CCEngine
             }
         }
 
-        void ApplyAnimatorPropertyTracks(Scene* scene, entt::entity owner, AnimatorComponent& animator)
+        void ApplyAnimatorPropertyTracks(Scene* scene, entt::entity owner, AnimatorComponent& animator, float delta, bool skipTransforms)
         {
+            std::unordered_set<DirectX::XMFLOAT3*> written;
             for (const auto& layer : animator.Layers)
             {
                 if (layer.Exited || layer.Weight <= 0.0001f || layer.ActiveStateIndex < 0 || layer.ActiveStateIndex >= static_cast<int>(layer.States.size()))
@@ -776,8 +1062,15 @@ namespace CCEngine
 
                 // Property Animation은 본이 없는 일반 오브젝트도 State Machine에서 움직이게 하는 경로다.
                 // Transform, Active, Light, Camera처럼 게임 결과에 영향을 주는 값을 같은 시간축으로 적용한다.
+                // 전이용 누적 시간은 보존하고, 키를 읽을 때만 클립 내부 시간으로 바꾼다.
+                const float duration = state.PropertyDurationSeconds();
+                const float sampleTime = state.Loop ? std::fmod(layer.StateTime, duration)
+                                                    : (std::min)(layer.StateTime, duration);
+                const bool wrapped = state.Loop && layer.StateTime >= duration &&
+                    sampleTime < delta * (std::max)(0.0f, state.Speed);
                 for (const auto& track : state.PropertyTracks)
-                    ApplyAnimatorPropertyTrack(scene, owner, track, layer.StateTime);
+                    if (!skipTransforms || track.ComponentName != "Transform")
+                        ApplyAnimatorPropertyTrack(scene, owner, track, layer, sampleTime, wrapped, written);
             }
         }
 
@@ -1578,9 +1871,10 @@ namespace CCEngine
             return false;
 
         entt::entity current = (entt::entity)entity;
+        size_t remaining = m_Registry.view<RelationshipComponent>().size() + 1;
         while (current != entt::null)
         {
-            if (!m_Registry.valid(current))
+            if (remaining-- == 0 || !m_Registry.valid(current))
                 return false;
 
             if (m_Registry.all_of<ActiveComponent>(current) &&
@@ -2027,6 +2321,15 @@ namespace CCEngine
                     script.RuntimeAwakeCalled = true;
                 }
             }
+        }
+
+        // 같은 프레임에 활성화된 객체들의 Awake를 먼저 마친다. 한 루프에서 Enable까지 호출하면
+        // A.OnEnable이 아직 Awake도 실행되지 않은 B를 참조하는 순서 의존성이 생긴다.
+        for (auto entityID : scriptView)
+        {
+            auto& script = scriptView.get<ScriptComponent>(entityID);
+            Entity entity{ entityID, this };
+            const bool activeInHierarchy = IsEntityActiveInHierarchy(entity);
 
             if (!script.RuntimeInstanceCreated)
                 continue;
@@ -2203,12 +2506,63 @@ namespace CCEngine
     void Scene::CreatePhysicsWorld3D()
     {
         m_PhysicsWorld3D = std::make_unique<PhysicsWorld3D>();
+        m_PhysicsTransformFailures.clear();
+        struct PreparedMesh
+        {
+            std::shared_ptr<const PhysicsWorld3D::TriangleMeshGeometry> Geometry;
+            std::string Error;
+        };
+        // 한 월드를 만드는 동안만 공유한다. 다음 Play에서는 새 메시를 읽고, 실행 중 형상은 불변으로 유지한다.
+        std::unordered_map<const Mesh*, PreparedMesh> meshGeometry;
+        size_t geometryBytes = 0;
+        const auto prepareMesh = [&](const Mesh& mesh) -> const PreparedMesh& {
+            auto [found, inserted] = meshGeometry.try_emplace(&mesh);
+            auto& prepared = found->second;
+            if (!inserted) return prepared;
+            const auto& vertices = mesh.GetVertices();
+            const auto& indices = mesh.GetIndices();
+            constexpr size_t perMeshBudget = 64u * 1024u * 1024u;
+            constexpr size_t worldBudget = 256u * 1024u * 1024u;
+            // 위치 배열을 복사하기 전에 검사한다. 손상된 대형 메시를 변환하다 메모리를 먼저 소진하지 않게 한다.
+            if (vertices.size() > perMeshBudget / sizeof(DirectX::XMFLOAT3)
+                || indices.size() > perMeshBudget / sizeof(uint32_t))
+            {
+                prepared.Error = "Geometry exceeds the per-mesh budget";
+                return prepared;
+            }
+            const size_t bytes = vertices.size() * sizeof(DirectX::XMFLOAT3) + indices.size() * sizeof(uint32_t);
+            if (bytes > perMeshBudget || bytes > worldBudget - geometryBytes)
+            {
+                prepared.Error = "Geometry exceeds the mesh/world budget";
+                return prepared;
+            }
+            try
+            {
+                std::vector<DirectX::XMFLOAT3> positions;
+                positions.reserve(vertices.size());
+                for (const auto& vertex : vertices) positions.push_back(vertex.Position);
+                prepared.Geometry = PhysicsWorld3D::BuildTriangleMeshGeometry(positions, indices, prepared.Error);
+                if (prepared.Geometry)
+                {
+                    const size_t storedBytes = prepared.Geometry->StorageBytes();
+                    if (storedBytes > worldBudget - geometryBytes)
+                    {
+                        prepared.Geometry.reset();
+                        prepared.Error = "Geometry including BVH exceeds the world budget";
+                    }
+                    else geometryBytes += storedBytes;
+                }
+            }
+            catch (const std::bad_alloc&)
+            {
+                prepared.Error = "Geometry allocation failed";
+            }
+            return prepared;
+        };
         auto view = m_Registry.view<TransformComponent>();
         for (auto entityID : view)
         {
             Entity entity{ entityID, this };
-            if (!IsEntityActiveInHierarchy(entity))
-                continue;
 
             const bool hasBox = entity.HasComponent<BoxCollider3DComponent>();
             const bool hasSphere = entity.HasComponent<SphereCollider3DComponent>();
@@ -2217,12 +2571,16 @@ namespace CCEngine
             if (!hasBox && !hasSphere && !hasCylinder && !hasMesh)
                 continue;
 
-            const auto& transform = entity.GetComponent<TransformComponent>();
             PhysicsWorld3D::BodyDesc desc;
             desc.EntityID = static_cast<uint32_t>(entityID);
-            desc.Position = transform.Translation;
-            desc.Rotation = transform.Rotation;
-            desc.Scale = transform.Scale;
+            DirectX::XMMATRIX world;
+            DirectX::XMFLOAT4 worldRotation;
+            if (!PhysicsWorldMatrix(m_Registry, entityID, world)
+                || !PhysicsDecompose(world, desc.Position, desc.Rotation, desc.Scale, worldRotation))
+            {
+                ConsoleLog::Error("Physics body has an invalid hierarchy, singular transform, or unsupported shear: " + std::to_string(desc.EntityID));
+                continue;
+            }
 
             if (entity.HasComponent<Rigidbody3DComponent>())
             {
@@ -2267,19 +2625,42 @@ namespace CCEngine
             {
                 const auto& collider = entity.GetComponent<MeshCollider3DComponent>();
                 desc.Shape = PhysicsWorld3D::ShapeType::MeshBounds;
+                desc.MeshConvex = collider.Convex;
+                if (entity.HasComponent<MeshComponent>() && entity.GetComponent<MeshComponent>().MeshData)
+                {
+                    const auto& sourceMesh = entity.GetComponent<MeshComponent>().MeshData;
+                    const auto& prepared = prepareMesh(*sourceMesh);
+                    desc.MeshGeometry = prepared.Geometry;
+                    if (!prepared.Geometry)
+                        ConsoleLog::Warning("MeshCollider geometry preparation failed for entity "
+                            + std::to_string(desc.EntityID) + ": " + prepared.Error);
+                    else if (sourceMesh->HasSkinWeights())
+                        ConsoleLog::Warning("MeshCollider uses undeformed source geometry for entity " + std::to_string(desc.EntityID));
+                }
+                else
+                    ConsoleLog::Warning("MeshCollider has no MeshComponent/MeshData for entity "
+                        + std::to_string(desc.EntityID));
+                if (collider.Convex && desc.MeshGeometry && (!desc.MeshGeometry->HasVolume
+                    || desc.MeshGeometry->SupportVertices.size() > 4096))
+                {
+                    ConsoleLog::Error("Convex MeshCollider requires a non-coplanar volume with at most 4096 unique referenced positions; simplify the source mesh: " + std::to_string(desc.EntityID));
+                    continue;
+                }
                 desc.Offset = collider.Offset;
                 desc.Size = collider.Size;
                 desc.IsTrigger = collider.IsTrigger;
-                // 비볼록 삼각형 메시를 움직이면 연속 충돌과 관성 계산이 필요하다.
-                // 1차 백엔드에서는 잘못된 결과를 내는 대신 정적 bounds로 명확히 제한한다.
+                // 지원하지 않는 Dynamic 비볼록 형상을 Static으로 몰래 바꾸지 않는다.
                 if (!collider.Convex && desc.Type == PhysicsWorld3D::BodyType::Dynamic)
                 {
-                    ConsoleLog::Warning("Rigidbody3D dynamic MeshCollider requires Convex. Using static bounds for entity " + std::to_string(desc.EntityID));
-                    desc.Type = PhysicsWorld3D::BodyType::Static;
+                    ConsoleLog::Error("Dynamic non-Convex MeshCollider is unsupported; body not created for entity " + std::to_string(desc.EntityID));
+                    continue;
                 }
             }
 
-            m_PhysicsWorld3D->AddBody(desc);
+            if (!m_PhysicsWorld3D->AddBody(desc))
+                ConsoleLog::Error("Physics body creation rejected for entity " + std::to_string(desc.EntityID)
+                    + "; check geometry, finite transforms, and nonzero mesh scale");
+            else m_PhysicsWorld3D->SetBodyEnabled(desc.EntityID, IsEntityActiveInHierarchy(entity));
         }
     }
 
@@ -2292,7 +2673,7 @@ namespace CCEngine
         {
             entt::entity a = static_cast<entt::entity>(event.EntityA);
             entt::entity b = static_cast<entt::entity>(event.EntityB);
-            if (!m_Registry.valid(a) || !m_Registry.valid(b) || a == b)
+            if (a == b || ((!m_Registry.valid(a) || !m_Registry.valid(b)) && event.Phase != PhysicsWorld3D::EventPhase::Exit))
                 continue;
 
             ScriptPhysicsEvent type;
@@ -2306,36 +2687,87 @@ namespace CCEngine
                 type = event.Phase == PhysicsWorld3D::EventPhase::Enter ? ScriptPhysicsEvent::OnCollisionEnter3D :
                     event.Phase == PhysicsWorld3D::EventPhase::Stay ? ScriptPhysicsEvent::OnCollisionStay3D : ScriptPhysicsEvent::OnCollisionExit3D;
             }
-            m_PhysicsEventQueue.push_back({ type, a, b });
-            m_PhysicsEventQueue.push_back({ type, b, a });
+            if (m_Registry.valid(a)) m_PhysicsEventQueue.push_back({ type, a, b });
+            if (m_Registry.valid(b)) m_PhysicsEventQueue.push_back({ type, b, a });
         }
     }
 
     void Scene::StepPhysicsWorld3D(float deltaTime)
     {
-        if (!m_PhysicsWorld3D)
+        if (!m_PhysicsWorld3D || !std::isfinite(deltaTime) || deltaTime <= 0.0f)
             return;
-
-        auto rigidbodyView = m_Registry.view<Rigidbody3DComponent, TransformComponent>();
-        rigidbodyView.each([&](auto entityID, auto& rigidbody, auto& transform)
+        const auto ids = m_PhysicsWorld3D->GetBodyIDs();
+        const auto reject = [&](entt::entity entity) {
+            m_PhysicsWorld3D->SetBodyEnabled(static_cast<uint32_t>(entity), false);
+            if (m_PhysicsTransformFailures.insert(entity).second)
+                ConsoleLog::Error("Physics transform rejected; body suspended until corrected: " + std::to_string(static_cast<uint32_t>(entity)));
+        };
+        for (uint32_t id : ids)
         {
-            if (rigidbody.Type == Rigidbody3DComponent::BodyType::Kinematic && IsEntityActiveInHierarchy(Entity{ entityID, this }))
-                m_PhysicsWorld3D->SetKinematicTransform(static_cast<uint32_t>(entityID), transform.Translation, transform.Rotation, deltaTime);
-        });
+            const auto handle = static_cast<entt::entity>(id);
+            if (!m_Registry.valid(handle) || !m_Registry.all_of<TransformComponent>(handle)
+                || !m_Registry.any_of<BoxCollider3DComponent, SphereCollider3DComponent, CylinderCollider3DComponent, MeshCollider3DComponent>(handle))
+            {
+                m_PhysicsWorld3D->RemoveBody(id);
+                m_PhysicsTransformFailures.erase(handle);
+                continue;
+            }
+            Entity entity{handle, this};
+            if (!IsEntityActiveInHierarchy(entity))
+            {
+                m_PhysicsWorld3D->SetBodyEnabled(id, false);
+                continue;
+            }
+            PhysicsWorld3D::BodyState state;
+            m_PhysicsWorld3D->GetBodyState(id, state);
+            DirectX::XMMATRIX world;
+            DirectX::XMFLOAT3 position, rotation, scale;
+            DirectX::XMFLOAT4 quaternion;
+            if (!PhysicsWorldMatrix(m_Registry, handle, world) || !PhysicsDecompose(world, position, rotation, scale, quaternion))
+            { reject(handle); continue; }
+            if (state.Type == PhysicsWorld3D::BodyType::Dynamic && state.Enabled)
+            {
+                position = state.Position;
+                rotation = state.Rotation;
+            }
+            if (!m_PhysicsWorld3D->SetBodyTransform(id, position, rotation, scale, state.Enabled ? deltaTime : 0.0f))
+            { reject(handle); continue; }
+            m_PhysicsWorld3D->SetBodyEnabled(id, true);
+            if (state.Type != PhysicsWorld3D::BodyType::Dynamic) m_PhysicsTransformFailures.erase(handle);
+        }
 
         m_PhysicsWorld3D->Step(deltaTime);
-        rigidbodyView.each([&](auto entityID, auto& rigidbody, auto& transform)
+        for (uint32_t id : ids)
         {
-            if (rigidbody.Type != Rigidbody3DComponent::BodyType::Dynamic || !IsEntityActiveInHierarchy(Entity{ entityID, this }))
-                return;
+            const auto handle = static_cast<entt::entity>(id);
+            if (!m_Registry.valid(handle) || !m_Registry.all_of<Rigidbody3DComponent, TransformComponent>(handle)) continue;
             PhysicsWorld3D::BodyState state;
-            if (!m_PhysicsWorld3D->GetBodyState(static_cast<uint32_t>(entityID), state))
-                return;
-            transform.Translation = state.Position;
-            transform.Rotation = state.Rotation;
+            if (!m_PhysicsWorld3D->GetBodyState(id, state) || !state.Enabled || state.Type != PhysicsWorld3D::BodyType::Dynamic) continue;
+            auto parentWorld = DirectX::XMMatrixIdentity();
+            if (m_Registry.all_of<RelationshipComponent>(handle))
+            {
+                const auto parent = m_Registry.get<RelationshipComponent>(handle).Parent;
+                if (parent != entt::null && !PhysicsWorldMatrix(m_Registry, parent, parentWorld, m_PhysicsWorld3D.get()))
+                { reject(handle); continue; }
+            }
+            const auto world = DirectX::XMMatrixScaling(state.Scale.x, state.Scale.y, state.Scale.z)
+                * DirectX::XMMatrixRotationRollPitchYaw(state.Rotation.x, state.Rotation.y, state.Rotation.z)
+                * DirectX::XMMatrixTranslation(state.Position.x, state.Position.y, state.Position.z);
+            DirectX::XMFLOAT3 position, rotation, scale;
+            DirectX::XMFLOAT4 quaternion;
+            if (!PhysicsDecompose(world * DirectX::XMMatrixInverse(nullptr, parentWorld), position, rotation, scale, quaternion))
+            { reject(handle); continue; }
+            auto& transform = m_Registry.get<TransformComponent>(handle);
+            auto& rigidbody = m_Registry.get<Rigidbody3DComponent>(handle);
+            transform.Translation = position;
+            transform.Rotation = rotation;
+            transform.Scale = scale;
+            transform.QuaternionRotation = quaternion;
+            transform.EulerRotation = {DirectX::XMConvertToDegrees(rotation.x), DirectX::XMConvertToDegrees(rotation.y), DirectX::XMConvertToDegrees(rotation.z)};
             rigidbody.LinearVelocity = state.LinearVelocity;
             rigidbody.AngularVelocity = state.AngularVelocity;
-        });
+            m_PhysicsTransformFailures.erase(handle);
+        }
         CollectPhysicsEvents3D();
     }
 
@@ -2349,7 +2781,9 @@ namespace CCEngine
 
         for (const QueuedPhysicsEvent& event : events)
         {
-            if (event.Entity == entt::null || event.Other == entt::null || !m_Registry.valid(event.Entity) || !m_Registry.valid(event.Other))
+            const bool exit3D = event.EventType == ScriptPhysicsEvent::OnCollisionExit3D || event.EventType == ScriptPhysicsEvent::OnTriggerExit3D;
+            if (event.Entity == entt::null || event.Other == entt::null || !m_Registry.valid(event.Entity)
+                || (!m_Registry.valid(event.Other) && !exit3D))
                 continue;
 
             Entity entity{ event.Entity, this };
@@ -2394,6 +2828,10 @@ namespace CCEngine
     // ====================================================================
     void Scene::OnRuntimeStart()
     {
+        m_AudioRuntime = std::make_unique<AudioRuntime>();
+        m_ObservedAnimators.clear();
+        m_VisibleAnimators.clear();
+        m_CulledAnimators.clear();
         m_State = SceneState::Play;
         m_FixedAccumulator = 0.0f;
         m_PhysicsEventQueue.clear();
@@ -2512,6 +2950,10 @@ namespace CCEngine
     // ====================================================================
     void Scene::OnRuntimeStop()
     {
+        m_AudioRuntime.reset();
+        m_ObservedAnimators.clear();
+        m_VisibleAnimators.clear();
+        m_CulledAnimators.clear();
         // 관리 객체를 먼저 정리해야 OnDisable/OnDestroy에서 아직 살아 있는 엔티티 컴포넌트에 접근할 수 있다.
         FlushDestroyQueue();
         StopScriptRuntime();
@@ -2555,8 +2997,16 @@ namespace CCEngine
     // ====================================================================
     // 매 프레임 업데이트
     // ====================================================================
-    void Scene::OnUpdate(float deltaTime)
+    void Scene::OnUpdate(float deltaTime, float unscaledDeltaTime)
     {
+        // 직전 업데이트 이후 모든 뷰의 결과를 합친다. 카메라/메시 정보가 없으면 보이는 것으로 취급한다.
+        m_CulledAnimators.clear();
+        for (auto id : m_ObservedAnimators)
+            if (!m_VisibleAnimators.count(id)) m_CulledAnimators.insert(id);
+        m_ObservedAnimators.clear();
+        m_VisibleAnimators.clear();
+        if (!std::isfinite(deltaTime) || deltaTime < 0.0f) deltaTime = 0.0f;
+        if (!std::isfinite(unscaledDeltaTime) || unscaledDeltaTime < 0.0f) unscaledDeltaTime = deltaTime;
         // 1. 물리 & 로직 (오직 Play 모드에서만!)
         if (m_State == SceneState::Play)
         {
@@ -2568,6 +3018,8 @@ namespace CCEngine
             while (m_FixedAccumulator >= m_FixedTimeStep)
             {
                 InvokeScriptUpdatePass(ScriptLifecycleEvent::FixedUpdate, m_FixedTimeStep);
+                // 물리 모드의 루트 이동은 이번 고정 스텝의 kinematic 동기화 전에 반영한다.
+                UpdateAnimators(m_FixedTimeStep, m_FixedTimeStep, true);
                 StepPhysicsWorld3D(m_FixedTimeStep);
                 m_FixedAccumulator -= m_FixedTimeStep;
             }
@@ -2614,6 +3066,48 @@ namespace CCEngine
             FlushDestroyQueue();
         } 
 
+        UpdateAnimators(deltaTime, unscaledDeltaTime, false);
+        if (m_AudioRuntime && m_State != SceneState::Edit)
+            m_AudioRuntime->Update(*this, m_State == SceneState::Pause);
+    }
+
+    bool Scene::PreviewAnimatorState(Entity entity, int layerIndex, int stateIndex, float timeSeconds)
+    {
+        if (m_State == SceneState::Play || entity.GetScene() != this || !m_Registry.valid(static_cast<entt::entity>(entity))
+            || !entity.HasComponent<AnimatorComponent>()) return false;
+        auto& animator = entity.GetComponent<AnimatorComponent>();
+        if (layerIndex < 0 || layerIndex >= static_cast<int>(animator.Layers.size())) return false;
+        auto& layer = animator.Layers[layerIndex];
+        if (stateIndex < 0 || stateIndex >= static_cast<int>(layer.States.size())) return false;
+        Entity current = entity;
+        size_t remaining = m_Registry.view<ModelComponent>().size() + m_Registry.view<RelationshipComponent>().size();
+        while (!current.HasComponent<ModelComponent>() && current.HasComponent<RelationshipComponent>() && remaining-- > 0)
+        {
+            const auto parent = current.GetComponent<RelationshipComponent>().Parent;
+            if (parent == entt::null || !m_Registry.valid(parent)) break;
+            current = {parent, this};
+        }
+        if (!current.HasComponent<ModelComponent>()) return false;
+        auto& model = current.GetComponent<ModelComponent>();
+        if (!model.TargetModel) return false;
+        const auto& state = layer.States[stateIndex];
+        const auto retarget = BuildRetargetContext(animator, model);
+        // 스크럽도 재생과 같은 샘플러를 사용하되 시간 진행·이벤트·루트 이동·IK 콜백은 실행하지 않는다.
+        const auto pose = EvaluateAnimatorStatePose(animator, model, state, timeSeconds, retarget.get(), true);
+        animator.AnimPlayer.ClearPoseOverride();
+        animator.AnimPlayer.StopAnimation();
+        animator.IsPlaying = false;
+        if (pose.empty()) return false;
+        animator.AnimPlayer.SetWriteDefaults(state.WriteDefaults);
+        animator.AnimPlayer.SetPoseOverride(pose);
+        const auto& nodes = model.NodePathEntityMap.empty() ? model.NodeEntityMap : model.NodePathEntityMap;
+        animator.AnimPlayer.Update(0.0f, model.TargetModel.get(), this, &nodes);
+        return true;
+    }
+
+    void Scene::UpdateAnimators(float deltaTime, float unscaledDeltaTime, bool fixedStep)
+    {
+        if (m_State == SceneState::Pause) return;
         // =========================================================
         // 2. 애니메이터 재생 업데이트 
         // =========================================================
@@ -2623,6 +3117,16 @@ namespace CCEngine
                 Entity entity{ entityID, this };
                 if (!IsEntityActiveInHierarchy(entity))
                     return;
+
+                const bool physicsMode = m_State == SceneState::Play
+                    && animComp.UpdateModeValue == AnimatorComponent::UpdateMode::AnimatePhysics;
+                if (physicsMode != fixedStep) return;
+                const float animationDelta = animComp.UpdateModeValue == AnimatorComponent::UpdateMode::UnscaledTime
+                    ? unscaledDeltaTime : deltaTime;
+                const bool culled = m_State == SceneState::Play && m_CulledAnimators.count(entityID) != 0;
+                if (culled && animComp.CullingModeValue == AnimatorComponent::CullingMode::CullCompletely) return;
+                const bool skipPose = culled
+                    && animComp.CullingModeValue == AnimatorComponent::CullingMode::CullUpdateTransforms;
 
                 bool shouldPlay = false;
                 if (m_State == SceneState::Play)
@@ -2664,18 +3168,22 @@ namespace CCEngine
                         for (auto& layer : animComp.Layers)
                         {
                             const float previousTime = layer.StateTime;
-                            AdvanceAnimatorLayer(animComp, layer, &modelComponent, entityID, deltaTime, true);
+                            AdvanceAnimatorLayer(animComp, layer, &modelComponent, entityID, animationDelta, true);
                             ApplyAnimatorRootMotion(this, entityID, animComp, layer, modelComponent, previousTime);
                         }
-                        ApplyAnimatorPropertyTracks(this, entityID, animComp);
+                        ApplyAnimatorPropertyTracks(this, entityID, animComp, animationDelta, skipPose);
                     }
 
                     const int runtimeLayerIndex = SelectRuntimeAnimatorLayer(animComp);
                     ApplyRuntimeLayerToLegacyFields(animComp, runtimeLayerIndex);
 
+                    // 상태 시간/이벤트/루트 이동은 유지하지만 본 포즈와 IK, 본 Transform 쓰기는 생략한다.
+                    // 다시 보이면 누적 delta를 재생하지 않고 현재 상태 시간의 포즈로 복귀한다.
+                    if (skipPose) return;
+
                     if (shouldPlay)
                     {
-                        const auto finalPose = EvaluateAnimatorLayeredPose(animComp, modelComponent);
+                        const auto finalPose = EvaluateAnimatorLayeredPose(animComp, modelComponent, entityID, m_State == SceneState::Play);
                         if (!finalPose.empty())
                         {
                             // State Machine이 계산한 최종 포즈를 재생기에 직접 넣는다.
@@ -2706,8 +3214,8 @@ namespace CCEngine
                 else if (shouldPlay)
                 {
                     for (auto& layer : animComp.Layers)
-                        AdvanceAnimatorLayer(animComp, layer, nullptr, entityID, deltaTime, true);
-                    ApplyAnimatorPropertyTracks(this, entityID, animComp);
+                        AdvanceAnimatorLayer(animComp, layer, nullptr, entityID, animationDelta, true);
+                    ApplyAnimatorPropertyTracks(this, entityID, animComp, animationDelta, skipPose);
                 }
             });
     }
@@ -2911,6 +3419,47 @@ namespace CCEngine
                     renderTransform = getTransform(rootEntity);
                     auto& animator = animatorComp->AnimPlayer;
                     boneMatrices = &animator.GetFinalBoneMatrices();
+                }
+
+                if (m_State == SceneState::Play && animatorComp && mesh.MeshData
+                    && animatorComp->CullingModeValue != AnimatorComponent::CullingMode::AlwaysAnimate)
+                {
+                    const auto owner = static_cast<entt::entity>(rootEntity);
+                    m_ObservedAnimators.insert(owner);
+                    bool visible = !mesh.MeshData->HasAnimationBounds();
+                    bool outside[6] = { true, true, true, true, true, true };
+                    auto includeBounds = [&](DirectX::FXMMATRIX local)
+                    {
+                        auto clipMatrix = local * renderTransform * camera.GetViewProjectionMatrix();
+                        const auto& low = mesh.MeshData->GetBoundsMin();
+                        const auto& high = mesh.MeshData->GetBoundsMax();
+                        for (int corner = 0; corner < 8; ++corner)
+                        {
+                            auto point = DirectX::XMVectorSet(corner & 1 ? high.x : low.x,
+                                corner & 2 ? high.y : low.y, corner & 4 ? high.z : low.z, 1);
+                            DirectX::XMFLOAT4 p;
+                            DirectX::XMStoreFloat4(&p, DirectX::XMVector4Transform(point, clipMatrix));
+                            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) || !std::isfinite(p.w))
+                            { visible = true; return; }
+                            outside[0] &= p.x < -p.w; outside[1] &= p.x > p.w;
+                            outside[2] &= p.y < -p.w; outside[3] &= p.y > p.w;
+                            outside[4] &= p.z < 0; outside[5] &= p.z > p.w;
+                        }
+                    };
+                    // 각 본으로 변환한 경계들의 볼록 영역은 정상화된 스킨 가중치 결과를 포함한다.
+                    // 정적 경계도 포함해 가중치가 없는 정점을 보수적으로 처리한다.
+                    if (!visible)
+                    {
+                        includeBounds(DirectX::XMMatrixIdentity());
+                        if (boneMatrices)
+                            for (int bone : mesh.MeshData->GetBoundsBoneIDs())
+                            {
+                                if (bone < 0 || static_cast<size_t>(bone) >= boneMatrices->size()) { visible = true; break; }
+                                includeBounds((*boneMatrices)[bone]);
+                            }
+                        visible = visible || std::none_of(std::begin(outside), std::end(outside), [](bool value) { return value; });
+                    }
+                    if (visible) m_VisibleAnimators.insert(owner);
                 }
 
                 DirectX::XMFLOAT4X4 world;

@@ -1,6 +1,8 @@
 #include "Scene/PrefabSerializer.h"
 #include "Animation/AnimatorControllerAsset.h"
 #include "Core/AssetDatabase.h"
+#include "Core/AtomicFile.h"
+#include "Core/ConsoleLog.h"
 #include "Scene/Components.h"
 #include "Renderer/MeshFactory.h"
 #include "Renderer/MaterialAsset.h"
@@ -1230,15 +1232,25 @@ namespace CCEngine
         }
 
         std::filesystem::path outputPath(filepath);
+        std::error_code directoryError;
         if (outputPath.has_parent_path())
-            std::filesystem::create_directories(outputPath.parent_path());
-
-        std::ofstream fout(filepath);
-        if (!fout.is_open())
+            std::filesystem::create_directories(outputPath.parent_path(), directoryError);
+        if (directoryError)
+        {
+            ConsoleLog::Error("Prefab directory creation failed: " + directoryError.message());
             return false;
-
-        fout << prefabData.dump(4);
-        AssetDatabase::EnsureMetaFile(filepath);
+        }
+        std::string error;
+        if (!WriteTextFileAtomic(outputPath, prefabData.dump(4), error))
+        {
+            ConsoleLog::Error("Prefab save failed: " + filepath + ": " + error);
+            return false;
+        }
+        if (!AssetDatabase::EnsureMetaFile(filepath))
+        {
+            ConsoleLog::Error("Prefab content saved, but metadata creation failed: " + filepath);
+            return false;
+        }
         return true;
     }
 

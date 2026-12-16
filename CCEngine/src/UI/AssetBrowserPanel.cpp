@@ -2414,6 +2414,13 @@ namespace CCEngine
                 undoItem.IsDirectory = std::filesystem::is_directory(path, ec) && !ec;
                 bool hasUndoBackup = m_AssetUndoManager && m_AssetUndoManager->PrepareDeleteBackup(path, undoItem);
 
+                // 폴더 안에도 생성 이력이 있을 수 있다. 백업을 못 만들면 삭제 자체를 중단한다.
+                if (!hasUndoBackup)
+                {
+                    ConsoleLog::Warning("Delete cancelled: Undo backup could not be prepared: " + path.string());
+                    continue;
+                }
+
                 if (AssetDatabase::RecycleAsset(path))
                 {
                     anyDeleted = true;
@@ -2423,6 +2430,8 @@ namespace CCEngine
                         ConsoleLog::Warning("Asset delete cannot be restored by Undo: " + path.string());
                     std::cout << "[AssetBrowser] Asset moved to recycle bin: " << path.string() << std::endl;
                 }
+                else
+                    ConsoleLog::Warning("Recycle failed; recovery backup retained: " + undoItem.BackupPath.string());
             }
 
             if (!anyDeleted)
@@ -2459,14 +2468,53 @@ namespace CCEngine
             bool reimportedAny = false;
             bool requestedScriptCompile = false;
             bool materialResourcesReady = true;
+            if (m_CanReimportMaterials && !m_CanReimportMaterials())
+            {
+                ConsoleLog::Warning("Material edits are pending; save the Inspector before reimporting assets.");
+                return false;
+            }
+            std::vector<std::filesystem::path> folders;
+            for (const auto& entry : selected)
+            {
+                if (entry.Type != AssetType::Folder || entry.DisplayName == "..") continue;
+                std::error_code error;
+                const auto path = std::filesystem::canonical(entry.Path, error);
+                if (error || !IsPathInsideRoot(path, true)) return false;
+                folders.push_back(path);
+            }
+            auto inside = [](const std::filesystem::path& path, const std::filesystem::path& root)
+            {
+                const auto relative = path.lexically_relative(root);
+                if (relative.empty() || relative.is_absolute()) return false;
+                for (const auto& part : relative) if (part == "..") return false;
+                return true;
+            };
+            std::sort(folders.begin(), folders.end());
+            folders.erase(std::unique(folders.begin(), folders.end()), folders.end());
+            // 상위 폴더에서 재귀 처리한 항목은 선택 목록에 다시 있어도 재임포트하지 않는다.
+            for (const auto& folder : folders)
+            {
+                const bool covered = std::any_of(folders.begin(), folders.end(), [&](const auto& other) {
+                    return folder != other && inside(folder, other);
+                });
+                if (covered) continue;
+                const bool success = RefreshCurrentFolder(true, folder);
+                reimportedAny = reimportedAny || success;
+                materialResourcesReady = materialResourcesReady && success;
+            }
             for (const AssetEntry& entry : selected)
             {
                 if (entry.Type == AssetType::Folder || IsVirtualSubAsset(entry))
+                    continue;
+                std::error_code pathError;
+                const auto canonical = std::filesystem::canonical(entry.Path, pathError);
+                if (!pathError && std::any_of(folders.begin(), folders.end(), [&](const auto& folder) { return inside(canonical, folder); }))
                     continue;
 
                 AssetImportResult result = AssetDatabase::ReimportAsset(entry.Path, true);
                 if (!result.Success)
                 {
+                    materialResourcesReady = false;
                     if (!result.Message.empty())
                         ConsoleLog::Error(result.Message);
                     continue;
@@ -2477,12 +2525,16 @@ namespace CCEngine
                     if (m_CanReimportMaterials && !m_CanReimportMaterials())
                     {
                         ConsoleLog::Warning("Material edits are pending; retry reimport after the Inspector saves.");
+                        materialResourcesReady = false;
                         continue;
                     }
                     std::vector<std::string> refreshed;
                     if (!ModelImporter::ReimportMaterials(entry.Path.string(), adoptLegacyBaseline, &refreshed))
+                    {
+                        materialResourcesReady = false;
                         ConsoleLog::Warning("Model material reimport incomplete; inspect material conflict diagnostics: " + entry.Path.string());
-                    if (!adoptLegacyBaseline && !refreshed.empty() && m_OnMaterialsReimported)
+                    }
+                    if (!refreshed.empty() && m_OnMaterialsReimported)
                     {
                         if (!m_OnMaterialsReimported(refreshed))
                         {
@@ -2510,7 +2562,14 @@ namespace CCEngine
             }
 
             // 실패한 갱신을 성공으로 알리거나 강제 프리뷰 재생성으로 이어가지 않는다.
-            if (!materialResourcesReady) return false;
+            if (!materialResourcesReady)
+            {
+                // 일부 파일은 게시됐을 수 있다. 실패 표시는 유지하면서 브라우저의 오래된 미리보기도 버린다.
+                InvalidateMaterialPreviewCache(false);
+                Refresh(false);
+                NotifyAssetDatabaseChanged();
+                return false;
+            }
             m_TexturePreviewCache.clear();
             m_TexturePreviewOrder.clear();
             InvalidateMaterialPreviewCache(true);
@@ -2520,23 +2579,60 @@ namespace CCEngine
             return true;
         }
 
-        bool AssetBrowserPanel::RefreshCurrentFolder(bool forceReimport)
+        bool AssetBrowserPanel::RefreshCurrentFolder(bool forceReimport, const std::filesystem::path& targetFolder)
         {
-            std::filesystem::path refreshRoot = IsPathInsideRoot(m_CurrentDirectory, true) ? m_CurrentDirectory : m_RootDirectory;
+            if (forceReimport && m_CanReimportMaterials && !m_CanReimportMaterials())
+            {
+                ConsoleLog::Warning("Material edits are pending; save the Inspector before force reimporting a folder.");
+                return false;
+            }
+            if (!targetFolder.empty() && !IsPathInsideRoot(targetFolder, true)) return false;
+            std::filesystem::path refreshRoot = !targetFolder.empty() ? targetFolder :
+                (IsPathInsideRoot(m_CurrentDirectory, true) ? m_CurrentDirectory : m_RootDirectory);
             AssetRefreshReport report = AssetDatabase::RefreshAssets(refreshRoot, forceReimport);
 
             bool requestedScriptCompile = false;
+            bool resourcesReady = report.Failed == 0;
+            std::vector<std::string> refreshedMaterials;
+            std::vector<std::filesystem::path> refreshedTextures;
             for (const AssetImportResult& result : report.Results)
             {
-                if (result.Success && result.Type == AssetKind::Script)
-                {
+                if (!result.Success) continue;
+                if (result.Type == AssetKind::Script)
                     requestedScriptCompile = true;
-                    break;
+                if (!forceReimport) continue;
+                // 폴더 갱신도 개별 재임포트와 같은 병합을 거쳐야 사용자 수정값이 보존된다.
+                if (result.Type == AssetKind::Model)
+                {
+                    std::vector<std::string> refreshed;
+                    if (!ModelImporter::ReimportMaterials(result.SourcePath.string(), false, &refreshed))
+                    {
+                        resourcesReady = false;
+                        ConsoleLog::Warning("Folder material reimport incomplete: " + result.SourcePath.string());
+                    }
+                    refreshedMaterials.insert(refreshedMaterials.end(), refreshed.begin(), refreshed.end());
                 }
+                else if (result.Type == AssetKind::Texture)
+                    refreshedTextures.push_back(result.SourcePath);
             }
 
             if (requestedScriptCompile)
                 ScriptCompiler::RequestCompile();
+
+            std::sort(refreshedMaterials.begin(), refreshedMaterials.end());
+            refreshedMaterials.erase(std::unique(refreshedMaterials.begin(), refreshedMaterials.end()), refreshedMaterials.end());
+            // 일부 저장에 성공했더라도 실패 판정은 유지하되, 저장된 재질의 씬 리소스는 갱신한다.
+            if (!refreshedMaterials.empty() && m_OnMaterialsReimported && !m_OnMaterialsReimported(refreshedMaterials))
+                resourcesReady = false;
+            if (!refreshedTextures.empty() && m_OnTexturesReimported && !m_OnTexturesReimported(refreshedTextures))
+                resourcesReady = false;
+            if (!resourcesReady)
+            {
+                ConsoleLog::Warning("Folder refresh incomplete; previous GPU resources are retained where preparation failed.");
+                Refresh(false);
+                NotifyAssetDatabaseChanged();
+                return false;
+            }
 
             m_TexturePreviewCache.clear();
             m_TexturePreviewOrder.clear();
@@ -6289,6 +6385,49 @@ namespace CCEngine
                             CreateAvatarInCurrentDirectory();
                         else if (command == "Refresh")
                             RefreshCurrentFolder(false);
+                        else if (command == "Restore Quarantined Assets")
+                        {
+                            if (m_AssetUndoManager && (m_AssetUndoManager->CanUndo() || m_AssetUndoManager->CanRedo()))
+                                ConsoleLog::Warning("Restart the editor before restoring quarantined assets; active file history must not be reused.");
+                            else
+                            {
+                                const auto records = AssetDatabase::GetAssetQuarantineRecords();
+                                if (records.empty()) ConsoleLog::Info("No quarantined asset records found.");
+                                for (const auto& record : records)
+                                {
+                                    const auto message = L"Restore these quarantined files to their original paths?\n\n" + record.wstring() +
+                                        L"\n\nExisting or changed files will not be overwritten. Resolve pending asset recovery first.";
+                                    const int answer = MessageBoxW(GetActiveWindow(), message.c_str(), L"Restore Quarantined Assets",
+                                        MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON2);
+                                    if (answer == IDCANCEL) break;
+                                    if (answer == IDYES && !AssetDatabase::RestoreAssetQuarantine(record)) break;
+                                }
+                                Refresh(false);
+                                NotifyAssetDatabaseChanged();
+                            }
+                        }
+                        else if (command == "Recover Asset Operations")
+                        {
+                            if (m_AssetUndoManager && (m_AssetUndoManager->CanUndo() || m_AssetUndoManager->CanRedo()))
+                                ConsoleLog::Warning("Restart the editor before recovering interrupted asset moves; active history must not be reused.");
+                            else
+                            {
+                                const auto journals = AssetDatabase::GetPendingAssetRecoveryJournals();
+                                if (journals.empty()) ConsoleLog::Info("No pending asset recovery journals found.");
+                                for (const auto& journal : journals)
+                                {
+                                    ConsoleLog::Info("Recovery journal: " + journal.string());
+                                    const auto message = L"Restore the original paths or material contents from this recovery journal?\n\n" + journal.wstring() +
+                                        L"\n\nMaterial edits are rolled back only when current contents match the recorded before/after states. External changes are preserved. Deletion backups can restore missing originals. Reload the scene after recovery. Unsupported or conflicting records remain protected.";
+                                    const int answer = MessageBoxW(GetActiveWindow(), message.c_str(), L"Recover Asset Operation",
+                                        MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON2);
+                                    if (answer == IDCANCEL) break;
+                                    if (answer == IDYES && !AssetDatabase::RecoverAssetBundleMove(journal)) break;
+                                }
+                                Refresh(false);
+                                NotifyAssetDatabaseChanged();
+                            }
+                        }
                         else if (command == "Refresh All")
                         {
                             AssetRefreshReport report = AssetDatabase::RefreshAssets(m_RootDirectory, false);
@@ -6311,17 +6450,40 @@ namespace CCEngine
                             ReimportSelectedAssets();
                         else if (command == "Adopt Baseline")
                             ReimportSelectedAssets(true);
-                        else if (command == "Audit Extracted Images")
+                        else if (command == "Quarantine Unused Images")
+                        {
+                            const auto selected = GetSelectedEntries();
+                            if (selected.size() == 1 && m_OnExtractedImagesCleanup)
+                            {
+                                for (const auto& line : m_OnExtractedImagesCleanup(selected.front().Path, m_RootDirectory)) ConsoleLog::Info(line);
+                                Refresh(false);
+                                NotifyAssetDatabaseChanged();
+                            }
+                        }
+                        else if (command == "Audit Extracted Images" || command == "Recheck Extracted Images")
                         {
                             const auto selected = GetSelectedEntries();
                             if (selected.size() == 1)
                             {
-                                const auto report = ModelImporter::AuditExtractedImages(selected.front().Path, m_RootDirectory);
+                                const auto report = m_OnExtractedImagesAudit ?
+                                    m_OnExtractedImagesAudit(selected.front().Path, m_RootDirectory, command == "Recheck Extracted Images") :
+                                    std::vector<std::string>{ "AUDIT BLOCKED: editor audit callback unavailable. All files preserved." };
                                 for (const auto& line : report) ConsoleLog::Info(line);
                                 MessageBoxW(GetActiveWindow(),
                                     L"Read-only image audit finished. See Console for protected files and review candidates.\n\n"
                                     L"No files were deleted or moved. Review candidates are NOT approved for deletion; live, Undo, script and binary model references require verification.",
                                     L"Extracted Image Audit", MB_OK | MB_ICONINFORMATION);
+                            }
+                        }
+                        else if (command == "Audit Material Bindings")
+                        {
+                            const auto selected = GetSelectedEntries();
+                            if (selected.size() == 1)
+                            {
+                                for (const auto& line : ModelImporter::AuditMaterialBindings(selected.front().Path))
+                                    ConsoleLog::Info(line);
+                                MessageBoxW(GetActiveWindow(), L"See Console for source slots and material paths.\nNo files were changed. Unreadable candidates are reported as incomplete.",
+                                    L"Material Binding Audit", MB_OK | MB_ICONINFORMATION);
                             }
                         }
                         else if (command == "Link Material")
@@ -6552,7 +6714,12 @@ namespace CCEngine
                             if (GetSelectedEntries().size() == 1 && entry.Type == AssetType::Material && m_AssetUndoManager)
                                 m_ContextMenuItems.push_back("Auto Binding");
                             if (GetSelectedEntries().size() == 1 && AssetDatabase::GetAssetKind(entry.Path) == AssetKind::Model)
+                            {
                                 m_ContextMenuItems.push_back("Audit Extracted Images");
+                                m_ContextMenuItems.push_back("Recheck Extracted Images");
+                                m_ContextMenuItems.push_back("Quarantine Unused Images");
+                                m_ContextMenuItems.push_back("Audit Material Bindings");
+                            }
                             if (GetSelectedEntries().size() == 1 && AssetDatabase::GetAssetKind(entry.Path) == AssetKind::Model)
                                 m_ContextMenuItems.push_back("Adopt Baseline");
                             if (GetSelectedEntries().size() == 1 && AssetDatabase::GetAssetKind(entry.Path) == AssetKind::Model && m_OnMaterialBindingRequested)
@@ -6571,6 +6738,8 @@ namespace CCEngine
                         m_ContextMenuItems.push_back("Create Avatar");
                         m_ContextMenuItems.push_back("Refresh");
                         m_ContextMenuItems.push_back("Refresh All");
+                        m_ContextMenuItems.push_back("Recover Asset Operations");
+                        m_ContextMenuItems.push_back("Restore Quarantined Assets");
                     }
 
                     m_ContextMenuVisible = !m_ContextMenuItems.empty();

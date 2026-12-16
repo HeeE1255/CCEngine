@@ -10,6 +10,7 @@
 #include "Renderer/BackendShaderPackage.h"
 #include "Runtime/RuntimeManifest.h"
 #include "Scripting/ScriptCompiler.h"
+#include "Audio/AudioClip.h"
 #include "json.hpp"
 #if defined(CC_ENABLE_DX12_RHI)
 #include "Platform/DirectX12/DX12Context.h"
@@ -23,6 +24,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <iterator>
@@ -2399,6 +2401,19 @@ namespace CCEngine
             return report;
         }
 
+        // 씬에서 진단 컴포넌트를 빼도 GameScripts.dll에는 테스트 코드가 남는다.
+        // 편집기와 CLI가 공유하는 지점에서 배포용 출력에 손대기 전에 차단한다.
+        if (!request.DevelopmentBuild)
+        {
+            const auto marker = projectRoot / ".cc-test-only";
+            if (std::filesystem::exists(marker, ec) || ec)
+            {
+                AddMessage(report, GameBuildMessageSeverity::Error, validateStage,
+                    "Release packaging requires a non-test project. Test scripts may be embedded in GameScripts.dll.", marker);
+                return report;
+            }
+        }
+
         const auto outputDirectory = std::filesystem::absolute(request.OutputDirectory, ec).lexically_normal();
         if (ec || outputDirectory.empty())
         {
@@ -2474,6 +2489,14 @@ namespace CCEngine
             AddMessage(report, GameBuildMessageSeverity::Error, validateStage, "Binary directory does not exist.", request.BinaryDirectory);
             return report;
         }
+        const auto convexLicense = binaryDirectory / "licenses" / "libccd" / "BSD-LICENSE";
+        if (!std::filesystem::is_regular_file(convexLicense, ec) || ec
+            || std::filesystem::file_size(convexLicense, ec) == 0 || ec)
+        {
+            AddMessage(report, GameBuildMessageSeverity::Error, validateStage,
+                "Required libccd license is missing or unreadable. Rebuild the engine before packaging.", convexLicense);
+            return report;
+        }
         if (cancellationRequested())
         {
             AddMessage(report, GameBuildMessageSeverity::Warning, "Cancel", "Build cancelled before staging.");
@@ -2516,6 +2539,8 @@ namespace CCEngine
         }
 
         bool copySucceeded = true;
+        copySucceeded &= CopyFileTracked(binaryDirectory / "licenses" / "libccd" / "BSD-LICENSE",
+            staging / "licenses" / "libccd" / "BSD-LICENSE", report, "Runtime Licenses", true, &incremental);
         publishProgress("Native Runtime", 0.10f, binaryDirectory);
         const std::array<std::pair<const char*, bool>, 7> runtimeFiles = {{
             { "CCEngine.dll", true },
@@ -2611,10 +2636,84 @@ namespace CCEngine
 
         }
 
-        AddMessage(
-            report,
-            GameBuildMessageSeverity::Info,
-            "Collect Dependencies",
+        // 스테이징 파일만 고친다. 제작 PC의 절대 음원 경로가 배포 씬에 남지 않게 한다.
+        for (const auto& dependency : dependencies.Assets)
+        {
+            if (!copySucceeded || cancellationRequested()) { copySucceeded = false; break; }
+            const auto packaged = staging / "assets" / dependency.RelativePath;
+            if (dependency.Kind == AssetKind::Audio)
+            {
+                AudioClipData decoded;
+                std::string error;
+                if (!DecodeAudioClip(packaged, decoded, error))
+                {
+                    AddMessage(report, GameBuildMessageSeverity::Error, "Validate Audio", error, dependency.SourcePath);
+                    copySucceeded = false;
+                }
+            }
+            if (dependency.Kind != AssetKind::Scene && dependency.Kind != AssetKind::Prefab) continue;
+            try
+            {
+                std::ifstream input(packaged);
+                nlohmann::json document;
+                input >> document;
+                input.close();
+                bool changed = false;
+                std::function<void(nlohmann::json&)> rewrite = [&](nlohmann::json& node)
+                {
+                    if (node.is_object())
+                    {
+                        if (node.contains("AudioPath") || node.contains("AudioGuid"))
+                        {
+                            const std::string guid = node.value("AudioGuid", "");
+                            const std::filesystem::path stored = node.value("AudioPath", "");
+                            if (!guid.empty() || !stored.empty())
+                            {
+                                const AssetDependency* match = nullptr;
+                                for (const auto& audio : dependencies.Assets)
+                                {
+                                    if (audio.Kind != AssetKind::Audio) continue;
+                                    bool same = !guid.empty() && guid == audio.Guid;
+                                    if (!same && !stored.empty())
+                                    {
+                                        std::error_code ec;
+                                        same = std::filesystem::equivalent(audio.SourcePath,
+                                            stored.is_absolute() ? stored : projectRoot / stored, ec);
+                                        if (!same && stored.is_relative())
+                                        {
+                                            ec.clear();
+                                            same = std::filesystem::equivalent(audio.SourcePath, dependency.SourcePath.parent_path() / stored, ec);
+                                        }
+                                    }
+                                    if (same) { match = &audio; break; }
+                                }
+                                if (!match) throw std::runtime_error("Audio reference has no collected package asset");
+                                node["AudioPath"] = (std::filesystem::path("assets") / match->RelativePath).generic_string();
+                                node["AudioGuid"] = match->Guid;
+                                changed = true;
+                            }
+                        }
+                        for (auto& item : node.items()) rewrite(item.value());
+                    }
+                    else if (node.is_array()) for (auto& item : node) rewrite(item);
+                };
+                rewrite(document);
+                if (changed)
+                {
+                    std::ofstream output(packaged, std::ios::trunc);
+                    output << document.dump(2);
+                    output.close();
+                    if (!output) throw std::runtime_error("Cannot write packaged audio references");
+                }
+            }
+            catch (const std::exception& error)
+            {
+                AddMessage(report, GameBuildMessageSeverity::Error, "Package Audio References", error.what(), dependency.SourcePath);
+                copySucceeded = false;
+            }
+        }
+
+        AddMessage(report, GameBuildMessageSeverity::Info, "Collect Dependencies",
             "Collected " + std::to_string(dependencies.Assets.size()) + " referenced asset(s) from the start scene.");
 
         RuntimeManifestData runtimeManifest;

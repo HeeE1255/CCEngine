@@ -13,6 +13,12 @@
 #include "Scene/Entity.h"
 #include "Scene/Components.h"
 #include "Renderer/Model.h"
+/*
+#ifdef CC_DEBUG
+#include "Core/PathContext.h"
+#include <fstream>
+#endif
+*/
 
 
 namespace CCEngine
@@ -571,6 +577,30 @@ namespace CCEngine
 
             // 최종 행렬은 오프셋 행렬과 월드 행렬의 곱입니다.
             m_FinalBoneMatrices[index] = offset * globalTransform;
+/*
+#ifdef CC_DEBUG
+            // 본 엔티티의 Transform은 스키닝 결과가 아니다. 실제 셰이더에 넘길 행렬을 기록한다.
+            if ((nodeName == "Hips" || nodeName == "mixamorig:Hips") && scene && scene->GetState() == SceneState::Play)
+            {
+                static std::ofstream trace([] {
+                    const auto& root = PathContext::ProjectRoot();
+                    if (std::filesystem::is_regular_file(root / ".cc-test-only") &&
+                        std::filesystem::is_regular_file(root / ".trace-skin"))
+                        return std::ofstream(root / "skin-hips.csv", std::ios::app);
+                    return std::ofstream{};
+                }());
+                if (trace.is_open())
+                {
+                    DirectX::XMFLOAT4X4 matrix;
+                    DirectX::XMStoreFloat4x4(&matrix, m_FinalBoneMatrices[index]);
+                    trace << GetTickCount64();
+                    for (const auto& row : matrix.m)
+                        for (float value : row) trace << ',' << value;
+                    trace << std::endl;
+                }
+            }
+#endif
+*/
         }
 
         // 자식 노드도 같은 규칙으로 재귀 계산합니다.

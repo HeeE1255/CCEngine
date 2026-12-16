@@ -14,6 +14,7 @@ namespace CCEngine
 {
     class Entity; // 전방 선언
     class PhysicsWorld3D;
+    class AudioRuntime;
     enum class SceneState { Edit = 0, Play = 1, Pause = 2 }; // 씬의 현재 상태를 나타내는 열거형
 
     class CC_API Scene
@@ -33,7 +34,8 @@ namespace CCEngine
         void RemoveScriptComponent(Entity entity);
 
         // 매 프레임 이 씬 안의 컴포넌트들을 업데이트
-        void OnUpdate(float deltaTime);
+        void OnUpdate(float deltaTime, float unscaledDeltaTime = -1.0f);
+        bool PreviewAnimatorState(Entity entity, int layerIndex, int stateIndex, float timeSeconds);
 
         // 3D 카메라로 씬을 렌더링하는 함수
         void OnRender2D(const PerspectiveCamera& camera);
@@ -61,6 +63,9 @@ namespace CCEngine
         Entity FindEntityByName(std::string_view name);
 
     private:
+        void UpdateAnimators(float deltaTime, float unscaledDeltaTime, bool fixedStep);
+        std::unordered_set<entt::entity> m_ObservedAnimators, m_VisibleAnimators;
+        std::unordered_set<entt::entity> m_CulledAnimators;
         struct PhysicsPair
         {
             entt::entity A = entt::null;
@@ -112,6 +117,8 @@ namespace CCEngine
 
         b2WorldId m_PhysicsWorldId = b2_nullWorldId; // Box2D 물리 월드의 ID
         std::unique_ptr<PhysicsWorld3D> m_PhysicsWorld3D;
+        std::unordered_set<entt::entity> m_PhysicsTransformFailures;
+        std::unique_ptr<AudioRuntime> m_AudioRuntime;
         float m_PhysicsUnitScale = 1.0f; // 렌더링 유닛 <-> 미터 비율
         float m_FixedTimeStep = 1.0f / 60.0f;
         float m_FixedAccumulator = 0.0f;

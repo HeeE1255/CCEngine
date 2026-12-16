@@ -20,6 +20,7 @@ namespace CCEngine
         static void RequestCompile();
         static bool Update();
         static bool IsCompiling();
+        static bool CanEnterPlayMode(std::string& reason);
         static ScriptBuildResult CompileForBuild(const std::filesystem::path& projectRoot = {});
     };
 }

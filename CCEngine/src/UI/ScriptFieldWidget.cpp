@@ -1,12 +1,15 @@
 #include "UI/ScriptFieldWidget.h"
 
 #include "Application.h"
+#include "Core/ConsoleLog.h"
 #include "Renderer/UIRenderer.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <iomanip>
+#include <limits>
+#include <locale>
 #include <sstream>
 
 namespace CCEngine::UI
@@ -33,7 +36,7 @@ namespace CCEngine::UI
         if (!m_IsVisible)
             return;
 
-        if (m_IsEditing && !IsKeyboardFocusOwner(this))
+        if (m_IsEditing && !m_CommitRejected && !IsKeyboardFocusOwner(this))
             CommitTextEdit();
 
         Window* renderWindow = Widget::GetCurrentRenderWindow();
@@ -158,12 +161,16 @@ namespace CCEngine::UI
             return false;
 
         if (e.GetKeyCode() == 8 && !m_InputBuffer.empty())
+        {
             m_InputBuffer.pop_back();
+            m_CommitRejected = false;
+        }
         else if (e.GetKeyCode() == 13)
             CommitTextEdit();
         else if (e.GetKeyCode() == 27)
         {
             m_IsEditing = false;
+            m_CommitRejected = false;
             ClearKeyboardFocus(this);
         }
         return true;
@@ -176,9 +183,10 @@ namespace CCEngine::UI
 
         char c = e.GetCharacter();
         if (m_Field.Type == ScriptFieldType::String ||
-            std::isdigit(static_cast<unsigned char>(c)) || c == '-' || c == '.' || c == ',')
+            std::isdigit(static_cast<unsigned char>(c)) || c == '-' || c == '+' || c == '.' || c == ',' || c == 'e' || c == 'E')
         {
             m_InputBuffer.push_back(c);
+            m_CommitRejected = false;
         }
         return true;
     }
@@ -197,8 +205,14 @@ namespace CCEngine::UI
 
     void ScriptFieldWidget::SetNumericValue(float value)
     {
+        if (!std::isfinite(value))
+            return;
+        if (m_Field.Type == ScriptFieldType::Int &&
+            (std::round(static_cast<double>(value)) < (std::numeric_limits<int>::min)() ||
+             std::round(static_cast<double>(value)) > (std::numeric_limits<int>::max)()))
+            return;
         if (m_Field.Display == ScriptFieldDisplay::Range)
-            value = (std::clamp)(value, m_Field.Min, m_Field.Max);
+            value = (std::clamp)(value, (std::min)(m_Field.Min, m_Field.Max), (std::max)(m_Field.Min, m_Field.Max));
         m_Setter(FormatNumeric(value));
     }
 
@@ -208,34 +222,67 @@ namespace CCEngine::UI
             return std::to_string((int)std::round(value));
 
         std::ostringstream stream;
-        stream << std::fixed << std::setprecision(3) << value;
+        // 표시용 반올림을 저장 값에 적용하면 작은 속도가 0이 된다. float 왕복 복원 정밀도를 유지한다.
+        stream.imbue(std::locale::classic());
+        stream << std::setprecision(std::numeric_limits<float>::max_digits10) << value;
         return stream.str();
     }
 
     void ScriptFieldWidget::BeginTextEdit()
     {
+        if (!m_IsEditing)
+            m_InputBuffer = m_Getter();
         m_IsEditing = true;
-        m_InputBuffer = m_Getter();
+        m_CommitRejected = false;
         SetKeyboardFocus(this);
     }
 
-    void ScriptFieldWidget::CommitTextEdit()
+    bool ScriptFieldWidget::CommitPendingEdits(Widget* root)
+    {
+        if (!root) return true;
+        // 숨긴 Inspector에도 미확정 값이 남을 수 있다. 저장은 렌더 여부와 무관하게 확인한다.
+        if (auto* field = dynamic_cast<ScriptFieldWidget*>(root))
+            if (field->m_IsEditing && !field->CommitTextEdit()) return false;
+        for (auto* child : root->GetChildren())
+            if (!CommitPendingEdits(child)) return false;
+        return true;
+    }
+
+    bool ScriptFieldWidget::CommitTextEdit()
     {
         if (m_Field.Type == ScriptFieldType::Int)
         {
-            try { m_Setter(std::to_string(std::stoi(m_InputBuffer))); }
-            catch (...) { m_Setter("0"); }
+            std::istringstream input(m_InputBuffer);
+            input.imbue(std::locale::classic());
+            int value = 0;
+            if (!(input >> value) || !(input >> std::ws).eof())
+            {
+                ConsoleLog::Warning("Invalid integer for script field " + m_Field.Name + ". Previous value preserved.");
+                m_CommitRejected = true;
+                return false;
+            }
+            m_Setter(std::to_string(value));
         }
         else if (m_Field.Type == ScriptFieldType::Float)
         {
-            try { m_Setter(FormatNumeric(std::stof(m_InputBuffer))); }
-            catch (...) { m_Setter("0.000"); }
+            std::istringstream input(m_InputBuffer);
+            input.imbue(std::locale::classic());
+            float value = 0.0f;
+            if (!(input >> value) || !std::isfinite(value) || !(input >> std::ws).eof())
+            {
+                ConsoleLog::Warning("Invalid number for script field " + m_Field.Name + ". Previous value preserved.");
+                m_CommitRejected = true;
+                return false;
+            }
+            SetNumericValue(value);
         }
         else
             m_Setter(m_InputBuffer);
 
         m_IsEditing = false;
+        m_CommitRejected = false;
         ClearKeyboardFocus(this);
+        return true;
     }
 
     void ScriptFieldWidget::DrawInput(float, float valueX, float valueWidth, const std::string& displayText)

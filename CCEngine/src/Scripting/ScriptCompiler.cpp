@@ -4,6 +4,8 @@
 #include "Scripting/ScriptMetadata.h"
 
 #include <array>
+#include <algorithm>
+#include <fstream>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -31,10 +33,15 @@ namespace CCEngine
         {
             uint64_t Fingerprint = 1469598103934665603ull;
             bool HasSources = false;
+            bool Valid = true;
             std::filesystem::file_time_type LatestWriteTime{};
         };
 
         bool s_SourceSnapshotInitialized = false;
+        SourceSnapshot s_CompileSnapshot;
+        uint64_t s_LastAttemptFingerprint = 0;
+        bool s_HasCompileResult = false;
+        bool s_LastCompileSucceeded = false;
         uint64_t s_SourceFingerprint = 0;
         bool s_AutoCompileArmed = false;
         std::chrono::steady_clock::time_point s_LastPollTime{};
@@ -56,7 +63,10 @@ namespace CCEngine
             std::error_code ec;
             auto writeTime = std::filesystem::last_write_time(file, ec);
             if (ec)
+            {
+                snapshot.Valid = false;
                 return;
+            }
 
             snapshot.HasSources = true;
             if (writeTime > snapshot.LatestWriteTime)
@@ -64,12 +74,26 @@ namespace CCEngine
 
             HashCombine(snapshot.Fingerprint, static_cast<uint64_t>(std::hash<std::string>{}(file.generic_string())));
             HashCombine(snapshot.Fingerprint, static_cast<uint64_t>(writeTime.time_since_epoch().count()));
+            std::ifstream source(file, std::ios::binary);
+            if (!source)
+            {
+                snapshot.Valid = false;
+                return;
+            }
+            char bytes[4096];
+            while (source.read(bytes, sizeof(bytes)) || source.gcount() > 0)
+                for (std::streamsize i = 0; i < source.gcount(); ++i)
+                    HashCombine(snapshot.Fingerprint, static_cast<unsigned char>(bytes[i]));
+            if (source.bad())
+                snapshot.Valid = false;
         }
 
         SourceSnapshot BuildSourceSnapshot()
         {
             SourceSnapshot snapshot;
             const auto scriptsRoot = std::filesystem::current_path() / "assets" / "Scripts";
+            HashCombine(snapshot.Fingerprint, std::hash<std::string>{}(scriptsRoot.generic_string()));
+            std::vector<std::filesystem::path> files;
             const std::array<std::filesystem::path, 2> sourceRoots =
             {
                 scriptsRoot / "Game",
@@ -80,14 +104,24 @@ namespace CCEngine
             {
                 std::error_code ec;
                 if (!std::filesystem::exists(root, ec))
+                {
+                    if (ec) snapshot.Valid = false;
                     continue;
+                }
 
                 for (std::filesystem::recursive_directory_iterator it(root, ec), end; it != end && !ec; it.increment(ec))
                 {
                     if (it->is_regular_file(ec) && it->path().extension() == ".cs")
-                        AddSourceFileToSnapshot(snapshot, it->path());
+                        files.push_back(it->path());
                 }
+                if (ec) snapshot.Valid = false;
             }
+
+            std::sort(files.begin(), files.end());
+            for (const auto& file : files)
+                AddSourceFileToSnapshot(snapshot, file);
+            if (snapshot.HasSources)
+                AddSourceFileToSnapshot(snapshot, scriptsRoot / "BuildScripts.ps1");
 
             return snapshot;
         }
@@ -209,10 +243,13 @@ namespace CCEngine
 
         void StartCompile()
         {
+            s_CompileSnapshot = BuildSourceSnapshot();
+            const auto projectRoot = std::filesystem::current_path();
+            s_AutoCompileArmed = false;
             s_Compiling = true;
             ConsoleLog::Info("Compiling C# scripts...");
             // 컴파일은 파일 접근과 외부 프로세스 대기가 대부분이므로 렌더 스레드 밖에서 실행한다.
-            s_CompileTask = std::async(std::launch::async, [] { return CompileScripts(); });
+            s_CompileTask = std::async(std::launch::async, [projectRoot] { return CompileScripts(projectRoot); });
         }
 
         void RequestCompileInternal()
@@ -305,18 +342,25 @@ namespace CCEngine
 
         CompileResult result = s_CompileTask.get();
         s_Compiling = false;
+        const SourceSnapshot snapshot = BuildSourceSnapshot();
+        s_HasCompileResult = true;
+        s_LastAttemptFingerprint = s_CompileSnapshot.Fingerprint;
+        // 완료 시점의 소스를 성공 기준으로 삼으면 빌드 도중 저장된 코드를 이미 빌드한 것으로 오인한다.
+        s_LastCompileSucceeded = result.ExitCode == 0 && s_CompileSnapshot.Valid && snapshot.Valid
+            && snapshot.Fingerprint == s_CompileSnapshot.Fingerprint;
         bool metadataChanged = false;
 
-        if (result.ExitCode == 0)
+        if (s_LastCompileSucceeded)
         {
             ScriptMetadata::Refresh();
             metadataChanged = true;
             ConsoleLog::Info(result.Output.empty() ? "C# scripts compiled successfully." : result.Output);
         }
-        else
+        else if (result.ExitCode != 0)
             ConsoleLog::Error(result.Output.empty() ? "C# script compilation failed." : result.Output);
 
-        SourceSnapshot snapshot = BuildSourceSnapshot();
+        if (snapshot.Fingerprint != s_CompileSnapshot.Fingerprint)
+            s_CompilePending = true;
         if (snapshot.HasSources)
         {
             s_SourceSnapshotInitialized = true;
@@ -335,6 +379,47 @@ namespace CCEngine
     bool ScriptCompiler::IsCompiling()
     {
         return s_Compiling;
+    }
+
+    bool ScriptCompiler::CanEnterPlayMode(std::string& reason)
+    {
+        reason.clear();
+        if (s_Compiling || s_CompilePending)
+        {
+            reason = "Wait for C# compilation to finish, then press Play again.";
+            return false;
+        }
+        const auto snapshot = BuildSourceSnapshot();
+        if (!snapshot.Valid)
+        {
+            reason = "Cannot verify C# sources or BuildScripts.ps1. Check file access before Play.";
+            return false;
+        }
+        if (!snapshot.HasSources)
+            return true;
+        if (s_AutoCompileArmed || !s_HasCompileResult || snapshot.Fingerprint != s_LastAttemptFingerprint)
+        {
+            StartCompile();
+            reason = "Compiling current C# sources. Press Play again after compilation succeeds.";
+            return false;
+        }
+        if (!s_LastCompileSucceeded)
+        {
+            reason = "C# compilation failed. Fix the Console errors and recompile before Play.";
+            return false;
+        }
+        const auto buildRoot = GetScriptsRoot() / "Build";
+        for (const auto* name : { "CCEngine.ScriptCore.dll", "GameScripts.dll", "GameScripts.manifest.json" })
+        {
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file(buildRoot / name, ec))
+            {
+                StartCompile();
+                reason = "C# build output is missing. Recompiling before Play.";
+                return false;
+            }
+        }
+        return true;
     }
 
     ScriptBuildResult ScriptCompiler::CompileForBuild(const std::filesystem::path& projectRoot)

@@ -58,6 +58,8 @@ namespace CCEngine
             void RefreshReimportPreviews() { InvalidateMaterialPreviewCache(true); }
             void SetMaterialRefreshBlocked(const std::vector<std::string>& paths, bool blocked);
             void SetOnTexturesReimported(std::function<bool(const std::vector<std::filesystem::path>&)> callback) { m_OnTexturesReimported = std::move(callback); }
+            void SetOnExtractedImagesAudit(std::function<std::vector<std::string>(const std::filesystem::path&, const std::filesystem::path&, bool)> callback) { m_OnExtractedImagesAudit = std::move(callback); }
+            void SetOnExtractedImagesCleanup(std::function<std::vector<std::string>(const std::filesystem::path&, const std::filesystem::path&)> callback) { m_OnExtractedImagesCleanup = std::move(callback); }
             void SetOnAssetHistoryChanged(std::function<void()> callback) { m_OnAssetHistoryChanged = std::move(callback); }
             void SetAssetUndoManager(AssetUndoManager* manager) { m_AssetUndoManager = manager; }
             void SetExternalWatcherActive(bool active) { m_ExternalWatcherActive = active; }
@@ -161,7 +163,7 @@ namespace CCEngine
             bool RequestDeleteSelectedAsset();
             bool RecycleSelectedAsset();
             bool ReimportSelectedAssets(bool adoptLegacyBaseline = false);
-            bool RefreshCurrentFolder(bool forceReimport);
+            bool RefreshCurrentFolder(bool forceReimport, const std::filesystem::path& targetFolder = {});
             bool CreateFolderInCurrentDirectory();
             bool CreateMaterialInCurrentDirectory();
             bool CreateShaderInCurrentDirectory();
@@ -422,6 +424,8 @@ namespace CCEngine
             std::function<void()> m_OnAssetDatabaseChanged = nullptr;
             std::function<bool(const std::vector<std::string>&)> m_OnMaterialsReimported;
             std::function<bool(const std::vector<std::filesystem::path>&)> m_OnTexturesReimported;
+            std::function<std::vector<std::string>(const std::filesystem::path&, const std::filesystem::path&, bool)> m_OnExtractedImagesAudit;
+            std::function<std::vector<std::string>(const std::filesystem::path&, const std::filesystem::path&)> m_OnExtractedImagesCleanup;
             std::unordered_set<std::string> m_BlockedMaterialRefreshes;
             std::function<bool()> m_CanReimportMaterials;
             std::function<void()> m_OnAssetHistoryChanged = nullptr;

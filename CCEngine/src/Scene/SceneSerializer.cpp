@@ -1,9 +1,12 @@
 #include "Scene/SceneSerializer.h"
 #include "Animation/AnimatorControllerAsset.h"
 #include "Core/AssetDatabase.h"
+#include "Core/AtomicFile.h"
+#include "Core/ConsoleLog.h"
 #include "Scene/Entity.h"
 #include "Scene/Components.h"
 #include "Renderer/MeshFactory.h"
+#include "Renderer/ModelImporter.h"
 #include "Renderer/MaterialAsset.h"
 #include "Renderer/Texture.h"
 
@@ -1116,7 +1119,7 @@ namespace CCEngine
         {
             for (auto& entityData : entitiesData)
             {
-                if (!entityData.contains("ModelComponent") || !entityData["ModelComponent"].contains("NodePathEntityMap"))
+                if (!entityData.contains("ModelComponent"))
                     continue;
 
                 uint32_t oldID = entityData["Entity"].get<uint32_t>();
@@ -1128,6 +1131,14 @@ namespace CCEngine
                 if (!modelEntity.HasComponent<ModelComponent>())
                     continue;
 
+                // 편집자가 지운 자식은 되살리지 않는다. 루트만 기록한 씬에서 명시적으로 요청할 때만 펼친다.
+                const auto& source = entityData["ModelComponent"];
+                if (!source.contains("NodePathEntityMap"))
+                {
+                    if (source.value("ExpandHierarchy", false))
+                        ModelImporter::ExpandModelRoot(modelEntity);
+                    continue;
+                }
                 auto& model = modelEntity.GetComponent<ModelComponent>();
                 model.NodePathEntityMap.clear();
                 model.NodeEntityMap.clear();
@@ -1255,15 +1266,17 @@ namespace CCEngine
         if (sceneText.empty())
             return false;
 
-        std::ofstream fout(filepath);
-        if (!fout.is_open())
+        std::string error;
+        if (!WriteTextFileAtomic(std::filesystem::path(filepath), sceneText, error))
+        {
+            ConsoleLog::Error("Scene save failed: " + filepath + ": " + error);
             return false;
-
-        fout << sceneText;
-        if (!fout.good())
+        }
+        if (!AssetDatabase::EnsureMetaFile(filepath))
+        {
+            ConsoleLog::Error("Scene content saved, but metadata creation failed: " + filepath);
             return false;
-
-        AssetDatabase::EnsureMetaFile(filepath);
+        }
         return true;
     }
 

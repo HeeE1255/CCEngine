@@ -7,6 +7,9 @@
     <Filter Include="src\Animation">
       <UniqueIdentifier>{5C00BBE1-C8C0-3618-91FB-7F95FD7A7BF4}</UniqueIdentifier>
     </Filter>
+    <Filter Include="src\Audio">
+      <UniqueIdentifier>{2DB6E7DC-A9E4-4869-BB51-2CCF0F47B0D1}</UniqueIdentifier>
+    </Filter>
     <Filter Include="src\Build">
       <UniqueIdentifier>{0C55A8B2-78BF-5C29-C1FD-0DCF2DA73A7E}</UniqueIdentifier>
     </Filter>
@@ -64,6 +67,18 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="src\Animation\AnimatorIK.h">
+      <Filter>src\Animation</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Audio\AudioClip.h">
+      <Filter>src\Audio</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Core\AtomicFile.h">
+      <Filter>src\Core</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Audio\AudioRuntime.h">
+      <Filter>src\Audio</Filter>
+    </ClInclude>
     <ClInclude Include="src\Animation\Animator.h">
       <Filter>src\Animation</Filter>
     </ClInclude>
@@ -376,6 +391,9 @@
     <ClInclude Include="src\Scene\ScriptableEntity.h">
       <Filter>src\Scene</Filter>
     </ClInclude>
+    <ClInclude Include="src\Core\GameKeyboardInput.h">
+      <Filter>src\Core</Filter>
+    </ClInclude>
     <ClInclude Include="src\Scripting\ScriptCompiler.h">
       <Filter>src\Scripting</Filter>
     </ClInclude>
@@ -489,6 +507,18 @@
     </ClInclude>
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="src\Animation\AnimatorIK.cpp">
+      <Filter>src\Animation</Filter>
+    </ClCompile>
+    <ClCompile Include="src\Audio\AudioClip.cpp">
+      <Filter>src\Audio</Filter>
+    </ClCompile>
+    <ClCompile Include="src\Core\AtomicFile.cpp">
+      <Filter>src\Core</Filter>
+    </ClCompile>
+    <ClCompile Include="src\Audio\AudioRuntime.cpp">
+      <Filter>src\Audio</Filter>
+    </ClCompile>
     <ClCompile Include="src\Animation\Animator.cpp">
       <Filter>src\Animation</Filter>
     </ClCompile>
@@ -769,6 +799,9 @@
     <ClCompile Include="src\Scene\SceneSerializer.cpp">
       <Filter>src\Scene</Filter>
     </ClCompile>
+    <ClCompile Include="src\Core\GameKeyboardInput.cpp">
+      <Filter>src\Core</Filter>
+    </ClCompile>
     <ClCompile Include="src\Scripting\ScriptCompiler.cpp">
       <Filter>src\Scripting</Filter>
     </ClCompile>
@@ -878,5 +911,15 @@
   <ItemGroup>
     <ClInclude Include="src\Build\FactorySmoke.h" />
     <ClCompile Include="src\Build\FactorySmoke.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <Filter Include="vendor\libccd" />
+    <ClCompile Include="src\Physics\ConvexContact.cpp"><Filter>src\Physics</Filter></ClCompile>
+    <ClInclude Include="src\Physics\ConvexContact.h"><Filter>src\Physics</Filter></ClInclude>
+    <ClCompile Include="vendor\libccd\src\ccd.c"><Filter>vendor\libccd</Filter></ClCompile>
+    <ClCompile Include="vendor\libccd\src\mpr.c"><Filter>vendor\libccd</Filter></ClCompile>
+    <ClCompile Include="vendor\libccd\src\polytope.c"><Filter>vendor\libccd</Filter></ClCompile>
+    <ClCompile Include="vendor\libccd\src\support.c"><Filter>vendor\libccd</Filter></ClCompile>
+    <ClCompile Include="vendor\libccd\src\vec3.c"><Filter>vendor\libccd</Filter></ClCompile>
   </ItemGroup>
 </Project>

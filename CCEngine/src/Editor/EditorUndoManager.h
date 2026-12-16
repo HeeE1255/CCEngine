@@ -81,6 +81,7 @@ namespace CCEngine {
         const std::vector<TransformUndoCommand>& GetTransformRedoStack() const { return m_TransformRedoStack; }
         const std::vector<SceneStructureCommand>& GetSceneUndoStack() const { return m_SceneUndoStack; }
         const std::vector<SceneStructureCommand>& GetSceneRedoStack() const { return m_SceneRedoStack; }
+        const std::shared_ptr<Scene>& GetPendingSceneSnapshot() const { return m_PendingSceneStructureBefore; }
 
     private:
         Scene* GetActiveScene() const;

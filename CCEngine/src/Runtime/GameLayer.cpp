@@ -4,6 +4,7 @@
 #include "Core/AssetDatabase.h"
 #include "Core/ConsoleLog.h"
 #include "Core/PathContext.h"
+#include "Core/GameKeyboardInput.h"
 #include "Renderer/Renderer.h"
 #include "Renderer/Renderer3D.h"
 #include "Scene/Components.h"
@@ -121,6 +122,8 @@ namespace CCEngine
 
     void GameLayer::OnUpdate(float deltaTime)
     {
+        GameKeyboardInput::SetTarget(m_Loaded ? &Application::Get()->GetWindow() : nullptr);
+        GameKeyboardInput::BeginFrame();
         if (m_Loaded && m_Scene)
             m_Scene->OnUpdate(deltaTime);
     }

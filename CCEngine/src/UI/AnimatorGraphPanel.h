@@ -26,6 +26,7 @@ namespace CCEngine::UI
         bool RequestRedoShortcut();
         bool ConsumeUndoShortcutEvent();
         bool ConsumeRedoShortcutEvent();
+        std::vector<std::string> GetImageReferenceAuditDocuments() const;
 
         virtual void OnRender() override;
         virtual bool OnEvent(Event& e) override;

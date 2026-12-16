@@ -33,6 +33,8 @@ namespace CCEngine::UI
         }
         bool AddAlwaysIncludeAsset(const std::filesystem::path& assetPath);
         bool RunAlwaysIncludeRegressionCheck(std::string& message);
+        const std::vector<std::filesystem::path>& GetAuditIncludedAssets() const { return m_Profile.Data().AlwaysIncludeAssets; }
+        bool IsBuildActive() const { return m_Building; }
         void OnUpdate(float deltaTime) override;
         void OnRender() override;
         bool OnEvent(Event& e) override;

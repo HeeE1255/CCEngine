@@ -44,6 +44,7 @@ mono_crash.*
 /outputs/
 /bin-int/
 /Sandbox/.ccengine/
+/.ccengine/
 /Sandbox/imgui.ini
 *.inspect.ndjson
 ~$*
@@ -74,6 +75,8 @@ mono_crash.*
 !/Sandbox/assets/scenes/ActiveLifecycleTest.ccscene
 !/Sandbox/assets/scenes/PhysicsDebugTest.ccscene
 !/Sandbox/assets/scenes/Physics3D_QA.ccscene
+!/Sandbox/assets/scenes/AlphaMinimal.ccscene
+!/Sandbox/assets/scenes/AlphaMinimal.ccscene.meta
 !/Sandbox/assets/scenes/Physics3D_QA.ccscene.meta
 !/Sandbox/assets/Scripts/
 !/Sandbox/assets/Scripts/BuildScripts.ps1

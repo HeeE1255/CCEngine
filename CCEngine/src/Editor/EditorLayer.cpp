@@ -20,6 +20,8 @@
 #include "Scene/PrefabSerializer.h"
 #include "Scene/SceneSerializer.h"
 #include "Scripting/ScriptCompiler.h"
+#include "Core/GameKeyboardInput.h"
+#include "UI/ScriptFieldWidget.h"
 #include "Utils/PlatformUtils.h"
 #include "Utils/MathUtils.h"
 #include "Renderer/ModelImporter.h"
@@ -840,6 +842,13 @@ namespace CCEngine {
 
     void EditorLayer::OnAttach()
     {
+        m_AssetUndoManager.SetOnMaterialBindingChanged([this](const auto& change, bool undo) {
+            return ApplyMaterialBindingToScenes(change, undo);
+        });
+        m_ScriptReferenceProvider = AssetDatabase::RegisterReferenceProvider("ManagedScriptRuntime", []
+        {
+            return ScriptEngine::CollectAssetReferences();
+        });
         m_ProjectSettings.Load();
         m_ProjectSettings.Normalize();
 
@@ -968,6 +977,12 @@ namespace CCEngine {
 
     void EditorLayer::OnDetach()
     {
+        m_AssetUndoManager.SetOnMaterialBindingChanged({});
+        if (m_ScriptReferenceProvider)
+        {
+            AssetDatabase::UnregisterReferenceProvider(m_ScriptReferenceProvider);
+            m_ScriptReferenceProvider = 0;
+        }
         m_AssetFileWatcher.Stop();
         m_AssetPickerService.Shutdown();
         m_AnimatorEditorService.Shutdown();
@@ -1129,7 +1144,8 @@ namespace CCEngine {
 
         // 2. 카메라 및 로직 업데이트
         editorStageStartedAt = std::chrono::steady_clock::now();
-        m_Camera.OnUpdate(deltaTime, m_ProjectSettings.Data(), allowSceneCameraNavigation);
+        UpdateGameKeyboardTarget();
+        m_Camera.OnUpdate(deltaTime, m_ProjectSettings.Data(), allowSceneCameraNavigation && !GameKeyboardInput::AcceptsInput());
         HandleShortcuts();
         ProcessAnimatorGraphOpenRequests();
         AddEditorHitchStage(editorHitchStages, "CameraShortcuts", editorStageStartedAt);
@@ -1207,6 +1223,7 @@ namespace CCEngine {
         Renderer::Clear();
         m_Framebuffer->ClearAttachment(1, -1);
 
+        GameKeyboardInput::BeginFrame();
         m_ActiveScene->OnUpdate(deltaTime);
         auto selectedEntity = m_HierarchyPanel->GetSelectedEntity();
         auto selectedEntities = m_HierarchyPanel->GetSelectedEntities();
@@ -2117,9 +2134,13 @@ namespace CCEngine {
         if (!m_ActiveScene || IsInPlayMode())
             return false;
 
-        if (ScriptCompiler::IsCompiling())
+        if (!CommitPendingScriptFields())
+            return false;
+
+        std::string scriptReadinessReason;
+        if (!ScriptCompiler::CanEnterPlayMode(scriptReadinessReason))
         {
-            ConsoleLog::Warning("Wait for C# script compilation to finish before entering Play Mode.");
+            ConsoleLog::Warning(scriptReadinessReason);
             return false;
         }
 
@@ -3070,6 +3091,17 @@ namespace CCEngine {
     // =========================================================================
     // 파일 세이브/로드 및 단축키 로직
     // =========================================================================
+    bool EditorLayer::CommitPendingScriptFields()
+    {
+        bool valid = UI::ScriptFieldWidget::CommitPendingEdits(m_RootUI);
+        for (auto* window : Application::Get()->GetSecondaryWindows())
+            if (window && !UI::ScriptFieldWidget::CommitPendingEdits(window->GetRootUI()))
+                valid = false;
+        if (!valid)
+            ConsoleLog::Warning("Action cancelled: correct the invalid script field or press Escape in that field to discard its edit.");
+        return valid;
+    }
+
     bool EditorLayer::SaveScene()
     {
         if (IsInPlayMode())
@@ -3077,6 +3109,9 @@ namespace CCEngine {
             ConsoleLog::Warning("Stop Play Mode before saving the scene. Runtime scene changes are temporary.");
             return false;
         }
+
+        if (!CommitPendingScriptFields())
+            return false;
 
         if (m_CurrentScenePath.empty())
             return SaveSceneAs();
@@ -3101,6 +3136,9 @@ namespace CCEngine {
             ConsoleLog::Warning("Stop Play Mode before saving the scene. Runtime scene changes are temporary.");
             return false;
         }
+
+        if (!CommitPendingScriptFields())
+            return false;
 
         std::filesystem::path initialDirPath = std::filesystem::current_path() / "assets" / "scenes";
         std::string initialDirStr = initialDirPath.string();
@@ -3289,6 +3327,9 @@ namespace CCEngine {
             ConsoleLog::Info("The selected graphics API is already active.");
             return;
         }
+
+        if (!CommitPendingScriptFields())
+            return;
 
         if (HasUnsavedSceneChanges())
         {
@@ -4789,39 +4830,49 @@ namespace CCEngine {
             BeginAssetPick("Material for slot " + std::to_string(slot) + ": " + name, { "material" },
                 [this, modelPath, slot, name, wide](const std::filesystem::path& path, const std::string&)
                 {
+                    for (auto* inspector : m_InspectorPanels)
+                        if (inspector && inspector->HasPendingMaterialEdits()) return false;
+                    std::vector<MaterialBindingEdit> planned;
+                    std::string previousBinding;
+                    if (!ModelImporter::PlanMaterialBinding(modelPath, slot, name, path.string(), planned, &previousBinding)) return false;
+                    std::string changedFiles;
+                    for (const auto& edit : planned) changedFiles += "\n" + edit.Path.string();
                     const auto message = wide("Model: " + modelPath + "\nSlot: " + std::to_string(slot) + ": " + name +
                         "\nMaterial: " + path.string() + "\n\nPreserve material values and register this source baseline?\n"
-                        "This pins the source index. Reordering or renaming source slots may require relinking.");
+                        "Existing explicit binding will return to automatic binding. The selected material's previous source ownership will be replaced.\n"
+                        "Files:" + changedFiles + "\n\nThis pins the source index. Reordering or renaming source slots may require relinking.");
                     if (MessageBoxW(GetActiveWindow(), message.c_str(), L"Link Material", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK)
                         return false;
-                    // 선택창이 열린 사이 원본이 바뀔 수 있으므로 저장 직전 슬롯을 다시 검사한다.
-                    std::error_code sizeError;
-                    if (std::filesystem::file_size(path, sizeError) > 4u * 1024u * 1024u || sizeError)
+                    // 확인창을 띄운 사이 원본/연결이 바뀌면 승인하지 않은 파일을 수정하지 않고 다시 선택하게 한다.
+                    std::vector<MaterialBindingEdit> checked;
+                    std::string checkedPrevious;
+                    if (!ModelImporter::PlanMaterialBinding(modelPath, slot, name, path.string(), checked, &checkedPrevious) ||
+                        planned.size() != checked.size() || previousBinding != checkedPrevious) return false;
+                    std::vector<AssetUndoManager::Item> items;
+                    for (size_t i = 0; i < planned.size(); ++i)
                     {
-                        ConsoleLog::Error("Material unavailable or exceeds editable history limit (4 MiB)");
-                        return false;
-                    }
-                    std::ifstream beforeFile(path, std::ios::binary);
-                    if (!beforeFile) return false;
-                    const std::string before((std::istreambuf_iterator<char>(beforeFile)), {});
-                    if (beforeFile.bad()) return false;
-                    beforeFile.close();
-                    if (!ModelImporter::BindMaterial(modelPath, slot, name, path.string())) return false;
-                    std::ifstream afterFile(path, std::ios::binary);
-                    const std::string after((std::istreambuf_iterator<char>(afterFile)), {});
-                    if (afterFile.is_open() && !afterFile.bad() && before != after)
-                    {
-                        AssetUndoManager::Command command;
-                        command.Operation = AssetUndoManager::Kind::EditText;
-                        command.Label = "Link Material";
+                        if (planned[i].Path != checked[i].Path || planned[i].Before != checked[i].Before || planned[i].After != checked[i].After)
+                        {
+                            ConsoleLog::Warning("Material binding changed during confirmation; reopen Link Material.");
+                            return false;
+                        }
                         AssetUndoManager::Item item;
-                        item.FromPath = path;
-                        item.BeforeText = before;
-                        item.AfterText = after;
-                        command.Items.push_back(std::move(item));
-                        m_AssetUndoManager.Push(command);
-                        MarkHistoryPanelDirty();
+                        item.FromPath = planned[i].Path;
+                        item.BeforeText = planned[i].Before;
+                        item.AfterText = planned[i].After;
+                        items.push_back(std::move(item));
                     }
+                    AssetUndoManager::MaterialBindingChange binding;
+                    binding.ModelPath = modelPath;
+                    binding.ModelGuid = AssetDatabase::GetGuidFromPath(modelPath);
+                    binding.SourceSlot = slot;
+                    binding.SourceName = name;
+                    binding.BeforePath = previousBinding;
+                    binding.AfterPath = path.string();
+                    if (!previousBinding.empty()) binding.BeforeGuid = AssetDatabase::GetGuidFromPath(previousBinding);
+                    binding.AfterGuid = AssetDatabase::GetGuidFromPath(path);
+                    if (!m_AssetUndoManager.EditTextFiles(items, "Link / Replace Material", binding)) return false;
+                    MarkHistoryPanelDirty();
                     for (auto* browser : m_AssetBrowserPanels) if (browser) browser->Refresh(true);
                     QueueAssetReferenceValidation();
                     ConsoleLog::Info("Material linked: " + path.string());
@@ -5029,6 +5080,199 @@ namespace CCEngine {
         }
     }
 
+    std::vector<std::string> EditorLayer::CleanupExtractedImages(const std::filesystem::path& model, const std::filesystem::path& root)
+    {
+        try
+        {
+            if (!AssetDatabase::PrepareAssetQuarantineStorage()) return {"CLEANUP BLOCKED: unsafe quarantine storage."};
+            const auto project = std::filesystem::current_path();
+            auto report = AuditExtractedImages(model, root, false);
+            const auto baseline = m_ExtractedImageAuditBaseline;
+            if (!baseline || !baseline->ReferenceCoverageComplete) return report;
+            std::vector<std::filesystem::path> selected;
+            for (const auto& image : baseline->Images)
+            {
+                if (!image.ReviewCandidate) continue;
+                const auto prompt = L"Move this unused extracted image and its metadata to recoverable quarantine?\n\n" + image.Path.wstring() +
+                    L"\n\nYes: include this image. No: preserve it. Cancel: cancel the entire operation.\nReferences will be checked again before moving any file.";
+                const int choice = MessageBoxW(GetActiveWindow(), prompt.c_str(), L"Quarantine Extracted Image", MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON2);
+                if (choice == IDCANCEL) return {"CLEANUP CANCELLED: no files moved."};
+                if (choice == IDYES) selected.push_back(image.Path);
+            }
+            if (selected.empty()) return {"CLEANUP: no approved review candidates; no files moved."};
+            if (project != std::filesystem::current_path()) return {"CLEANUP BLOCKED: active project changed."};
+            std::shared_ptr<ImageAuditLease> lease;
+            report = AuditExtractedImages(model, root, false, &lease);
+            const auto current = m_ExtractedImageAuditBaseline;
+            std::vector<std::string> diagnostics;
+            if (!lease || !current || !ModelImporter::ValidateExtractedImageSelection(*baseline, *current, selected, diagnostics))
+            {
+                report.insert(report.begin(), diagnostics.begin(), diagnostics.end());
+                return report;
+            }
+            std::vector<std::filesystem::path> files;
+            std::vector<std::string> expected;
+            for (const auto& path : selected)
+            {
+                const auto found = std::find_if(current->Images.begin(), current->Images.end(), [&](const auto& image) { return image.Path == path; });
+                if (found == current->Images.end()) return {"CLEANUP BLOCKED: approved image disappeared."};
+                files.insert(files.end(), {path, AssetDatabase::GetMetaPath(path), AssetDatabase::GetGeneratedRecordPath(path)});
+                expected.insert(expected.end(), found->MoveFingerprints.begin(), found->MoveFingerprints.end());
+            }
+            // 참조 문서/부모 폴더 잠금은 유지한다. 이동 파일만 넘겨주고 새 잠금 아래 내용 지문을 다시 대조한다.
+            lease->ReleaseMoveFiles(files);
+            const auto result = AssetDatabase::QuarantineAssetFiles(files, [&](const auto& fingerprints)
+            {
+                lease->Verify();
+                return fingerprints == expected;
+            });
+            lease.reset();
+            m_ExtractedImageAuditBaseline.reset();
+            AssetDatabase::MarkDirty();
+            return {std::string(result.Status == AssetFileMoveStatus::Completed ? "CLEANUP COMPLETE: " : "CLEANUP NOT COMPLETED: ") + result.Message,
+                "Approved images: " + std::to_string(selected.size()) + ". Restore with Restore Quarantined Assets."};
+        }
+        catch (const std::exception& error) { return {"CLEANUP BLOCKED: " + std::string(error.what())}; }
+    }
+
+    std::vector<std::string> EditorLayer::AuditExtractedImages(const std::filesystem::path& model, const std::filesystem::path& root, bool recheck,
+        std::shared_ptr<ImageAuditLease>* lease)
+    {
+        if (!recheck) m_ExtractedImageAuditBaseline.reset();
+        try
+        {
+            ExtractedImageAuditContext context;
+            const auto domain = [&](ImageReferenceDomain id, ImageReferenceCoverage coverage, const std::string& detail)
+            {
+                context.Domains[static_cast<size_t>(id)] = {coverage, detail};
+            };
+            std::unordered_set<Scene*> visited;
+            std::unordered_set<const MaterialAsset*> materials;
+            size_t bytes = 0;
+            const auto append = [&](std::string document)
+            {
+                bytes += document.size();
+                if (bytes > 32u * 1024u * 1024u) throw std::runtime_error("Session reference budget exceeded");
+                context.ReferenceDocuments.push_back(std::move(document));
+            };
+            const auto collectScene = [&](Scene* scene)
+            {
+                if (!scene || !visited.insert(scene).second) return;
+                if (visited.size() > 256) throw std::runtime_error("Scene history audit limit exceeded");
+                append(SceneSerializer(scene).SerializeToString());
+                // 씬 JSON에는 재질 경로만 저장된다. 미저장 재질과 GPU 텍스처의 원본 경로도 따로 보존한다.
+                auto meshes = scene->GetRegistry().view<MeshComponent>();
+                const auto collectMaterial = [&](const std::shared_ptr<MaterialAsset>& material)
+                {
+                    if (material && materials.insert(material.get()).second) append(material->ToJson().dump());
+                };
+                for (auto entity : meshes)
+                {
+                    const auto& mesh = meshes.get<MeshComponent>(entity);
+                    collectMaterial(mesh.Material);
+                    for (const auto& slot : mesh.MaterialSlots) collectMaterial(slot.Material);
+                    if (mesh.AlbedoMap) append(nlohmann::json(mesh.AlbedoMap->GetSourcePath()).dump());
+                }
+            };
+            collectScene(m_ActiveScene);
+            collectScene(m_EditorScene);
+            collectScene(m_UndoManager.GetPendingSceneSnapshot().get());
+            for (const auto& command : m_UndoManager.GetSceneUndoStack())
+            {
+                collectScene(command.Before.get());
+                collectScene(command.After.get());
+            }
+            for (const auto& command : m_UndoManager.GetSceneRedoStack())
+            {
+                collectScene(command.Before.get());
+                collectScene(command.After.get());
+            }
+            domain(ImageReferenceDomain::ScenesAndSceneHistory, ImageReferenceCoverage::Verified,
+                "active/edit scenes and pending/undo/redo snapshots collected");
+            for (const auto* inspector : m_InspectorPanels)
+                if (inspector) for (auto document : inspector->GetMaterialAuditDocuments()) append(std::move(document));
+            if (m_MaterialGraphPanel) append(m_MaterialGraphPanel->GetImageReferenceAuditDocument());
+            if (!m_SavedSceneSnapshot.empty()) append(m_SavedSceneSnapshot);
+            if (const auto* animatorPanel = m_AnimatorEditorService.GetPanel())
+                for (auto document : animatorPanel->GetImageReferenceAuditDocuments()) append(std::move(document));
+            domain(ImageReferenceDomain::MaterialEditors, ImageReferenceCoverage::Verified,
+                "Inspector and material graph buffers/history collected");
+            const auto reasonsBeforeHistory = context.ProtectedReasons.size();
+            m_AssetUndoManager.CollectImageAuditReferences(context.ReferenceDocuments, context.ProtectedReasons);
+            if (!AssetDatabase::GetAssetQuarantineRecords().empty())
+                context.ProtectedReasons.push_back("quarantine restore records may retain asset references; restore or review them first");
+            bytes = 0;
+            for (const auto& document : context.ReferenceDocuments) bytes += document.size();
+            const auto& project = m_ProjectSettings.Data();
+            append(nlohmann::json::array({project.StartScenePath, project.StartSceneGuid}).dump());
+            if (m_BuildSettingsPanel)
+            {
+                context.IncludedAssetPaths = m_BuildSettingsPanel->GetAuditIncludedAssets();
+                nlohmann::json included = nlohmann::json::array();
+                for (const auto& path : context.IncludedAssetPaths) included.push_back(path.generic_string());
+                append(included.dump());
+            }
+            domain(ImageReferenceDomain::AssetHistory,
+                context.ProtectedReasons.size() == reasonsBeforeHistory ? ImageReferenceCoverage::Verified : ImageReferenceCoverage::Blocked,
+                context.ProtectedReasons.size() == reasonsBeforeHistory ? "registered file history collected" : "opaque or unresolved history entries");
+            const bool runtimeActive = ScriptEngine::IsRunning() || (m_ActiveScene && m_ActiveScene->GetState() != SceneState::Edit);
+            domain(ImageReferenceDomain::RuntimeExecution, runtimeActive ? ImageReferenceCoverage::Blocked : ImageReferenceCoverage::Verified,
+                runtimeActive ? "Play/Pause or script execution is active" : "runtime execution stopped");
+            // 런타임이 멈췄다는 사실은 외부 코드가 파일을 참조하지 않는다는 증거가 아니다. 두 계약을 분리한다.
+            const auto external = AssetDatabase::CollectExternalReferences();
+            nlohmann::json externalDocuments = nlohmann::json::array();
+            for (const auto& guid : external.Guids) externalDocuments.push_back(guid);
+            for (const auto& path : external.Paths)
+            {
+                externalDocuments.push_back(path.generic_string());
+                context.IncludedAssetPaths.push_back(path);
+            }
+            append(externalDocuments.dump());
+            context.ProtectedReasons.insert(context.ProtectedReasons.end(), external.ProtectionReasons.begin(), external.ProtectionReasons.end());
+            // 보관한 토큰만으로 등록 상태를 단정하지 않고 이번 수집에 실제 참여했는지 확인한다.
+            const bool scriptProviderPresent = m_ScriptReferenceProvider &&
+                std::find(external.ProviderTokens.begin(), external.ProviderTokens.end(), m_ScriptReferenceProvider) != external.ProviderTokens.end();
+            domain(ImageReferenceDomain::ExternalConsumers,
+                scriptProviderPresent && external.Complete ? ImageReferenceCoverage::Verified : ImageReferenceCoverage::Blocked,
+                "registered providers revision " + std::to_string(external.Revision) +
+                    (scriptProviderPresent ? "" : "; required script provider is missing"));
+            const bool editorOperationActive = m_AssetPickerService.IsActive() ||
+                (m_BuildSettingsPanel && m_BuildSettingsPanel->IsBuildActive());
+            // 기본 창의 데이터 소유자를 대조한 결과다. 선택창 콜백과 빌드 작업은 별도 수명을 가지므로 완료 전 차단한다.
+            domain(ImageReferenceDomain::OtherEditorDomains,
+                editorOperationActive ? ImageReferenceCoverage::Blocked : ImageReferenceCoverage::Verified,
+                editorOperationActive ? "asset picker or build operation is active" :
+                    "built-in scene/Animator/settings buffers collected; view/history/browser panels borrow inspected data");
+            auto current = std::make_shared<ExtractedImageAuditSnapshot>();
+            auto report = ModelImporter::AuditExtractedImages(model, root, &context, current.get(), lease);
+            if (recheck)
+            {
+                std::vector<std::string> diagnostics;
+                if (!m_ExtractedImageAuditBaseline)
+                    diagnostics.push_back("RECHECK BLOCKED: run Audit Extracted Images for this model first.");
+                else
+                {
+                    std::vector<std::filesystem::path> candidates;
+                    for (const auto& image : m_ExtractedImageAuditBaseline->Images)
+                        if (image.ReviewCandidate) candidates.push_back(image.Path);
+                    if (candidates.empty())
+                        diagnostics.push_back("RECHECK PROTECTED: baseline has no review candidates. No files changed.");
+                    else
+                        ModelImporter::ValidateExtractedImageSelection(*m_ExtractedImageAuditBaseline, *current, candidates, diagnostics);
+                }
+                report.insert(report.begin(), diagnostics.begin(), diagnostics.end());
+                // 재검사는 기준을 갱신하지 않는다. 변경된 결과를 재검사 한 번으로 승인하지 않기 위해서다.
+            }
+            else if (current->Complete)
+                m_ExtractedImageAuditBaseline = std::move(current);
+            return report;
+        }
+        catch (const std::exception& error)
+        {
+            return { "AUDIT BLOCKED: session reference collection failed: " + std::string(error.what()) + ". All files preserved." };
+        }
+    }
+
     bool EditorLayer::RefreshChangedTextures(const std::vector<std::filesystem::path>& paths)
     {
         std::vector<std::filesystem::path> textures;
@@ -5102,6 +5346,102 @@ namespace CCEngine {
         for (size_t i = 0; i < directTargets.size(); ++i)
             directTargets[i]->AlbedoMap = std::move(prepared[i]);
         return true;
+    }
+
+    bool EditorLayer::ApplyMaterialBindingToScenes(const AssetUndoManager::MaterialBindingChange& change, bool undo)
+    {
+        const auto& expectedPath = undo ? change.AfterPath : change.BeforePath;
+        const auto& replacementPath = undo ? change.BeforePath : change.AfterPath;
+        const auto& expectedGuid = undo ? change.AfterGuid : change.BeforeGuid;
+        const auto& replacementGuid = undo ? change.BeforeGuid : change.AfterGuid;
+        // 자동 연결을 유일하게 찾지 못한 경우 None이나 사용자 지정 슬롯을 추측해서 바꾸지 않는다.
+        if (change.BeforePath.empty()) return true;
+        try
+        {
+            for (auto* inspector : m_InspectorPanels)
+                if (inspector && inspector->HasPendingMaterialEdits()) return false;
+            std::ifstream modelMetadata(AssetDatabase::GetMetaPath(change.ModelPath));
+            nlohmann::json modelIdentity; modelMetadata >> modelIdentity;
+            if (change.ModelGuid.empty() || modelIdentity.value("guid", std::string{}) != change.ModelGuid) return false;
+            const auto samePath = [](const std::string& a, const std::string& b) {
+                if (a.empty() || b.empty()) return false;
+                std::error_code error;
+                return std::filesystem::equivalent(a, b, error) && !error;
+            };
+            const auto matches = [&](const std::string& guid, const std::string& path) {
+                if (!expectedGuid.empty() && !guid.empty()) return guid == expectedGuid;
+                return samePath(path, expectedPath);
+            };
+            MaterialAsset material;
+            if (!material.LoadFromFile(replacementPath, false)) return false;
+            MaterialAsset expectedMaterial;
+            if (!expectedMaterial.LoadFromFile(expectedPath, false)) return false;
+            const auto expectedValues = expectedMaterial.ToJson(false);
+            std::ifstream metadata(AssetDatabase::GetMetaPath(replacementPath));
+            nlohmann::json identity; metadata >> identity;
+            if (replacementGuid.empty() || identity.value("guid", std::string{}) != replacementGuid) return false;
+            std::ifstream previousMetadata(AssetDatabase::GetMetaPath(expectedPath));
+            nlohmann::json previousIdentity; previousMetadata >> previousIdentity;
+            if (expectedGuid.empty() || previousIdentity.value("guid", std::string{}) != expectedGuid) return false;
+
+            struct Pending { MeshComponent* Target; MeshComponent Value; };
+            std::vector<Pending> pending;
+            const std::array<Scene*, 2> scenes{m_ActiveScene, m_EditorScene};
+            for (size_t sceneIndex = 0; sceneIndex < scenes.size(); ++sceneIndex)
+            {
+                auto* scene = scenes[sceneIndex];
+                if (!scene || (sceneIndex == 1 && scene == scenes[0])) continue;
+                auto view = scene->GetRegistry().view<MeshComponent>();
+                for (auto entity : view)
+                {
+                    auto& mesh = view.get<MeshComponent>(entity);
+                    if (!mesh.MeshData || !mesh.MeshData->ImportedMaterial) continue;
+                    const auto& source = *mesh.MeshData->ImportedMaterial;
+                    if (source.SourceIndex != change.SourceSlot || source.Name != change.SourceName ||
+                        !samePath(source.ModelPath, change.ModelPath)) continue;
+                    const bool primary = matches(mesh.MaterialAssetGuid, mesh.MaterialPath);
+                    // 현재 단일 구간 렌더링은 주 참조와 slot 0이 같은 대상이다. 둘이 다르면 개별 편집으로 보고 보호한다.
+                    if (!primary || (!mesh.MaterialSlots.empty() &&
+                        !matches(mesh.MaterialSlots[0].MaterialAssetGuid, mesh.MaterialSlots[0].MaterialPath))) continue;
+                    // 같은 에셋을 참조해도 인스턴스에서 바꾼 속성은 덮어쓰지 않는다. 임포트 이력은 비교에서 제외한다.
+                    if (!mesh.Material || mesh.Material->ToJson(false) != expectedValues ||
+                        (!mesh.MaterialSlots.empty() && (!mesh.MaterialSlots[0].Material ||
+                            mesh.MaterialSlots[0].Material->ToJson(false) != expectedValues))) continue;
+                    MeshComponent next = mesh;
+                    next.Material = std::make_shared<MaterialAsset>(material);
+                    next.MaterialPath = replacementPath;
+                    next.MaterialAssetGuid = replacementGuid;
+                    next.MaterialMissing = false;
+                    if (!next.MaterialSlots.empty())
+                    {
+                        auto& slot = next.MaterialSlots[0];
+                        slot.Material = std::make_shared<MaterialAsset>(material);
+                        slot.MaterialPath = replacementPath;
+                        slot.MaterialAssetGuid = replacementGuid;
+                        slot.Missing = false;
+                    }
+                    pending.push_back({&mesh, std::move(next)});
+                }
+            }
+            if (pending.empty()) return true;
+            if (!Renderer3D::PrepareReimportedMaterialResources({material})) return false;
+            // 모든 할당과 GPU 준비가 끝난 뒤 참조만 교체한다. 실패 중간에 한 씬만 바뀌는 것을 막는다.
+            for (auto& update : pending)
+            {
+                auto& target = *update.Target;
+                target.Material.swap(update.Value.Material);
+                target.MaterialPath.swap(update.Value.MaterialPath);
+                target.MaterialAssetGuid.swap(update.Value.MaterialAssetGuid);
+                target.MaterialMissing = update.Value.MaterialMissing;
+                target.MaterialSlots.swap(update.Value.MaterialSlots);
+            }
+            return true;
+        }
+        catch (const std::exception& error)
+        {
+            ConsoleLog::Error("Scene material binding preparation failed: " + std::string(error.what()));
+            return false;
+        }
     }
 
     bool EditorLayer::RefreshReimportedMaterials(const std::vector<std::string>& paths,
@@ -5437,6 +5777,40 @@ namespace CCEngine {
         return false;
     }
 
+    void EditorLayer::UpdateGameKeyboardTarget()
+    {
+        auto* app = Application::Get();
+        if (IsInPlayMode())
+        {
+            for (auto* image : m_GameViewWidgets)
+            {
+                if (!UI::Widget::IsKeyboardFocusOwner(image))
+                    continue;
+                UI::Widget* root = image;
+                bool visible = true;
+                for (UI::Widget* widget = image; widget; widget = widget->GetParent())
+                {
+                    visible = visible && widget->IsVisible();
+                    root = widget;
+                }
+                if (!visible) continue;
+                Window* owner = app->GetWindow().GetRootUI() == root ? &app->GetWindow() : nullptr;
+                for (auto* window : app->GetSecondaryWindows())
+                    if (window && window->GetRootUI() == root) owner = window;
+                if (!owner) continue;
+                GameKeyboardInput::SetTarget(owner, [image]()
+                {
+                    if (!UI::Widget::IsKeyboardFocusOwner(image)) return false;
+                    for (UI::Widget* widget = image; widget; widget = widget->GetParent())
+                        if (!widget->IsVisible()) return false;
+                    return true;
+                });
+                return;
+            }
+        }
+        GameKeyboardInput::SetTarget(nullptr);
+    }
+
     void EditorLayer::HandleShortcuts()
     {
         bool isRightMouseDown = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
@@ -5453,6 +5827,17 @@ namespace CCEngine {
         bool isFPressedNow = (GetAsyncKeyState('F') & 0x8000) != 0;
         bool isXPressedNow = (GetAsyncKeyState('X') & 0x8000) != 0;
         bool isVPressedNow = (GetAsyncKeyState('V') & 0x8000) != 0;
+
+        if (GameKeyboardInput::AcceptsInput())
+        {
+            s_IsOPressedLastFrame = isOPressedNow;
+            s_IsDPressedLastFrame = isDPressedNow;
+            s_IsFPressedLastFrame = isFPressedNow;
+            s_IsXPressedLastFrame = isXPressedNow;
+            s_IsVPressedLastFrame = isVPressedNow;
+            m_IsSPressedLastFrame = isSPressedNow;
+            return;
+        }
 
         if (!isRightMouseDown)
         {
@@ -5512,6 +5897,8 @@ namespace CCEngine {
 
     bool EditorLayer::HandleGlobalKeyPressed(KeyPressedEvent& e)
     {
+        if (GameKeyboardInput::AcceptsInput())
+            return true;
         if (!e.IsControlDown() && m_ViewportWidget)
         {
             auto [mouseX, mouseY] = Application::Get()->GetWindow().GetMousePosition();
@@ -5886,6 +6273,8 @@ namespace CCEngine {
             browser->SetOnAssetHistoryChanged([this]() { MarkHistoryPanelDirty(); });
             browser->SetOnMaterialsReimported([this](const std::vector<std::string>& paths) { return RefreshReimportedMaterials(paths); });
             browser->SetOnTexturesReimported([this](const std::vector<std::filesystem::path>& paths) { return RefreshChangedTextures(paths); });
+            browser->SetOnExtractedImagesAudit([this](const auto& model, const auto& root, bool recheck) { return AuditExtractedImages(model, root, recheck); });
+            browser->SetOnExtractedImagesCleanup([this](const auto& model, const auto& root) { return CleanupExtractedImages(model, root); });
             browser->SetCanReimportMaterials([this]() {
                 return std::none_of(m_InspectorPanels.begin(), m_InspectorPanels.end(),
                     [](auto* panel) { return panel && panel->HasPendingMaterialEdits(); });
@@ -5935,6 +6324,11 @@ namespace CCEngine {
                 if (showHiddenWindow(m_GameWindows)) return;
                 auto* gameWindow = new UI::WindowPanel("GameViewExtra", "Game View");
                 auto* gameImage = new UI::ImageWidget("GameViewImageExtra", m_GameFramebuffer->GetColorAttachmentRendererID(0));
+                gameImage->SetOnMouseDown([this, gameImage](float, float)
+                {
+                    UI::Widget::SetKeyboardFocus(gameImage);
+                    UpdateGameKeyboardTarget();
+                });
                 gameImage->SetAnchorMin(0.0f, 0.0f);
                 gameImage->SetAnchorMax(1.0f, 1.0f);
                 gameImage->SetOffsetMin(0.0f, 24.0f);
@@ -6661,6 +7055,11 @@ namespace CCEngine {
 
         RendererHandle gameTex = m_GameFramebuffer->GetColorAttachmentRendererID(0);
         m_GameViewWidget = new UI::ImageWidget("GameViewWidget", gameTex);
+        m_GameViewWidget->SetOnMouseDown([this](float, float)
+        {
+            UI::Widget::SetKeyboardFocus(m_GameViewWidget);
+            UpdateGameKeyboardTarget();
+        });
         m_GameViewWidget->SetAnchorMin(0.0f, 0.0f); m_GameViewWidget->SetAnchorMax(1.0f, 1.0f);
         m_GameViewWidget->SetOffsetMin(0.0f, 24.0f); m_GameViewWidget->SetOffsetMax(0.0f, 0.0f);
         m_GameWindow->AddChild(m_GameViewWidget);
@@ -6702,6 +7101,8 @@ namespace CCEngine {
         m_AssetBrowserPanel->SetOnAssetHistoryChanged([this]() { MarkHistoryPanelDirty(); });
         m_AssetBrowserPanel->SetOnMaterialsReimported([this](const std::vector<std::string>& paths) { return RefreshReimportedMaterials(paths); });
         m_AssetBrowserPanel->SetOnTexturesReimported([this](const std::vector<std::filesystem::path>& paths) { return RefreshChangedTextures(paths); });
+        m_AssetBrowserPanel->SetOnExtractedImagesAudit([this](const auto& model, const auto& root, bool recheck) { return AuditExtractedImages(model, root, recheck); });
+        m_AssetBrowserPanel->SetOnExtractedImagesCleanup([this](const auto& model, const auto& root) { return CleanupExtractedImages(model, root); });
         m_AssetBrowserPanel->SetCanReimportMaterials([this]() {
             return std::none_of(m_InspectorPanels.begin(), m_InspectorPanels.end(),
                 [](auto* panel) { return panel && panel->HasPendingMaterialEdits(); });

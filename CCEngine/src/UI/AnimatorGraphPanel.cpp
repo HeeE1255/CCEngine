@@ -3,6 +3,7 @@
 #include "Application.h"
 #include "Animation/Animator.h"
 #include "Animation/AnimatorControllerAsset.h"
+#include "json.hpp"
 #include "Core/AssetDatabase.h"
 #include "Events/KeyEvent.h"
 #include "Events/MouseEvent.h"
@@ -734,6 +735,26 @@ namespace CCEngine::UI
         : WindowPanel(name, "Animator")
     {
         SetClipToBounds(true);
+    }
+
+    std::vector<std::string> AnimatorGraphPanel::GetImageReferenceAuditDocuments() const
+    {
+        std::vector<std::string> documents;
+        size_t bytes = 0;
+        const auto append = [&](std::string text)
+        {
+            bytes += text.size();
+            if (bytes > 32u * 1024u * 1024u) throw std::runtime_error("Animator editor history audit budget exceeded");
+            documents.push_back(std::move(text));
+        };
+        Entity target = m_TargetEntity;
+        if (target && target.HasComponent<AnimatorComponent>())
+            append(AnimatorControllerAsset::SerializeToString(target.GetComponent<AnimatorComponent>()));
+        if (m_HasPendingGraphEditSnapshot) append(AnimatorControllerAsset::SerializeToString(m_PendingGraphEditSnapshot));
+        for (const auto& snapshot : m_UndoStack) append(AnimatorControllerAsset::SerializeToString(snapshot));
+        for (const auto& snapshot : m_RedoStack) append(AnimatorControllerAsset::SerializeToString(snapshot));
+        append(nlohmann::json::array({m_StateNameEditBuffer, m_ParameterEditBuffer, m_BlendValueEditBuffer, m_PropertyEditBuffer}).dump());
+        return documents;
     }
 
     void AnimatorGraphPanel::SetTarget(Entity entity)
@@ -5274,13 +5295,7 @@ namespace CCEngine::UI
     {
         if (state.Motion == AnimatorComponent::State::MotionType::PropertyClip)
         {
-            float duration = 1.0f;
-            for (const auto& track : state.PropertyTracks)
-            {
-                for (const auto& key : track.Keys)
-                    duration = (std::max)(duration, key.TimeSeconds);
-            }
-            return (std::max)(0.05f, duration);
+            return state.PropertyDurationSeconds();
         }
 
         const float rawDuration = GetSelectedStateRawDurationSeconds(animator, state);
@@ -5298,6 +5313,8 @@ namespace CCEngine::UI
 
     void AnimatorGraphPanel::ApplyTimelinePreview(AnimatorComponent& animator, AnimatorComponent::State& state, float timeSeconds)
     {
+        if (!m_TargetEntity || !m_TargetEntity.GetScene() || m_TargetEntity.GetScene()->GetState() == SceneState::Play)
+            return;
         auto* layer = GetActiveLayer(animator);
         if (!layer)
             return;
@@ -5319,6 +5336,7 @@ namespace CCEngine::UI
         {
             animator.RuntimeClip.reset();
             animator.RuntimeClipKey.clear();
+            animator.AnimPlayer.ClearPoseOverride();
             animator.AnimPlayer.StopAnimation();
             SyncBaseLayerToLegacyGraph(animator);
             return;
@@ -5327,48 +5345,9 @@ namespace CCEngine::UI
         animator.SelectedClipName = state.Name;
         SyncBaseLayerToLegacyGraph(animator);
 
-        // 스크럽은 현재 State의 시간만 바꾼 뒤 같은 클립을 0초 업데이트로 평가한다.
-        // 자동 재생을 켜지 않기 때문에 타임라인을 놓은 뒤에도 클립이 혼자 계속 흐르지 않는다.
-        std::filesystem::path sourcePath = state.MotionPath;
-        if (!state.MotionAssetGuid.empty())
-        {
-            std::filesystem::path guidPath = AssetDatabase::GetPathFromGuid(state.MotionAssetGuid);
-            if (!guidPath.empty())
-                sourcePath = guidPath;
-        }
-        if (sourcePath.empty() && !animator.SourceAssetGuid.empty())
-        {
-            std::filesystem::path guidPath = AssetDatabase::GetPathFromGuid(animator.SourceAssetGuid);
-            if (!guidPath.empty())
-                sourcePath = guidPath;
-        }
-        if (sourcePath.empty())
-            sourcePath = animator.SourcePath;
-        if (!animator.RuntimeClip && !sourcePath.empty())
-            animator.RuntimeClip = AnimationClip::LoadShared(sourcePath.string(), (uint32_t)(std::max)(0, state.ClipIndex));
-        if (!animator.RuntimeClip)
-            return;
-
-        animator.AnimPlayer.PlayAnimation(animator.RuntimeClip, false);
-        animator.AnimPlayer.SetCurrentTime(layer->StateTime * animator.RuntimeClip->GetTicksPerSecond());
-
-        Entity current = m_TargetEntity;
-        while (current && current.HasComponent<RelationshipComponent>() && !current.HasComponent<ModelComponent>())
-        {
-            entt::entity parentID = current.GetComponent<RelationshipComponent>().Parent;
-            if (parentID == entt::null)
-                break;
-            current = { parentID, current.GetScene() };
-        }
-        if (current && current.HasComponent<ModelComponent>())
-        {
-            auto& modelComponent = current.GetComponent<ModelComponent>();
-            if (modelComponent.TargetModel)
-            {
-                const auto& nodeMap = modelComponent.NodePathEntityMap.empty() ? modelComponent.NodeEntityMap : modelComponent.NodePathEntityMap;
-                animator.AnimPlayer.Update(0.0f, modelComponent.TargetModel.get(), current.GetScene(), &nodeMap);
-            }
-        }
+        if (m_TargetEntity && m_TargetEntity.GetScene())
+            m_TargetEntity.GetScene()->PreviewAnimatorState(m_TargetEntity, animator.ActiveLayerIndex,
+                m_SelectedStateIndex, layer->StateTime);
     }
 
     AnimatorGraphPanel::StateNodeRect AnimatorGraphPanel::GetStateRect(int stateIndex) const

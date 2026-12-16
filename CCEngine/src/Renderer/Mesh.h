@@ -89,6 +89,10 @@ namespace CCEngine
         const std::vector<Vertex3D>& GetVertices() const { return m_Vertices; }
         const std::vector<uint32_t>& GetIndices() const { return m_Indices; }
         bool HasSkinWeights() const { return m_HasSkinWeights; }
+        bool HasAnimationBounds() const { return m_AnimationBoundsValid; }
+        const DirectX::XMFLOAT3& GetBoundsMin() const { return m_BoundsMin; }
+        const DirectX::XMFLOAT3& GetBoundsMax() const { return m_BoundsMax; }
+        const std::vector<int>& GetBoundsBoneIDs() const { return m_BoundsBoneIDs; }
 
     private:
         std::shared_ptr<VertexBuffer> m_VertexBuffer;
@@ -96,5 +100,8 @@ namespace CCEngine
         std::vector<Vertex3D> m_Vertices;
         std::vector<uint32_t> m_Indices;
         bool m_HasSkinWeights = false;
+        bool m_AnimationBoundsValid = false;
+        DirectX::XMFLOAT3 m_BoundsMin{}, m_BoundsMax{};
+        std::vector<int> m_BoundsBoneIDs;
     };
 }

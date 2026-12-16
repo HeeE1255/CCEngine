@@ -4,6 +4,7 @@
 #include "Scene/Components.h"
 
 #include <filesystem>
+#include <string>
 
 namespace CCEngine
 {
@@ -11,6 +12,7 @@ namespace CCEngine
     {
     public:
         static bool SaveToFile(const std::filesystem::path& path, const AnimatorComponent& animator);
+        static std::string SerializeToString(const AnimatorComponent& animator, const std::string& name = {});
         static bool LoadFromFile(const std::filesystem::path& path, AnimatorComponent& animator);
         static void Normalize(AnimatorComponent& animator);
 

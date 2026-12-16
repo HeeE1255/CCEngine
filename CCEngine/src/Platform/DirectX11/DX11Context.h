@@ -6,6 +6,7 @@
 #include <Windows.h>
 #include <cstdint>
 #include <vector>
+#include <wrl/client.h>
 
 namespace CCEngine
 {
@@ -40,6 +41,8 @@ namespace CCEngine
         static DX11Context* Get();
 
     private:
+        HRESULT CreateBackBufferTargets();
+        Microsoft::WRL::ComPtr<ID3D11DepthStencilView> m_BackDepth;
         HWND m_hWnd;
 
         std::shared_ptr<DX11Device> m_Device;

@@ -5,6 +5,8 @@
 #include <filesystem>
 #include <string>
 #include <vector>
+#include <optional>
+#include <functional>
 
 namespace CCEngine
 {
@@ -30,6 +32,19 @@ namespace CCEngine
             bool IsDirectory = false;
             std::string BeforeText;
             std::string AfterText;
+            std::filesystem::path RecoveryJournalPath;
+        };
+
+        struct MaterialBindingChange
+        {
+            std::string ModelPath;
+            unsigned int SourceSlot = 0;
+            std::string BeforePath;
+            std::string AfterPath;
+            std::string BeforeGuid;
+            std::string AfterGuid;
+            std::string SourceName;
+            std::string ModelGuid;
         };
 
         struct Command
@@ -37,10 +52,15 @@ namespace CCEngine
             Kind Operation = Kind::Move;
             std::string Label;
             std::vector<Item> Items;
+            std::optional<MaterialBindingChange> BindingChange;
         };
 
         void Push(const Command& command);
         bool EditTextFile(const std::filesystem::path& path, const std::string& before, const std::string& after, const std::string& label);
+        bool EditTextFiles(const std::vector<Item>& items, const std::string& label,
+            const std::optional<MaterialBindingChange>& bindingChange = std::nullopt);
+        void SetOnMaterialBindingChanged(std::function<bool(const MaterialBindingChange&, bool)> callback)
+        { m_OnMaterialBindingChanged = std::move(callback); }
         bool CanUndo() const { return !m_UndoStack.empty(); }
         bool CanRedo() const { return !m_RedoStack.empty(); }
         bool Undo(std::filesystem::path* preferredDirectory = nullptr);
@@ -48,6 +68,7 @@ namespace CCEngine
         bool Seek(size_t targetAppliedCount, std::filesystem::path* preferredDirectory = nullptr);
         size_t GetAppliedCount() const { return m_UndoStack.size(); }
         std::vector<std::string> GetHistoryLabels() const;
+        void CollectImageAuditReferences(std::vector<std::string>& documents, std::vector<std::string>& protectionReasons) const;
 
         bool PrepareDeleteBackup(const std::filesystem::path& source, Item& item) const;
         bool PrepareImportBackup(const std::filesystem::path& importedPath, Item& item) const;
@@ -67,6 +88,8 @@ namespace CCEngine
         // 여러 에셋 브라우저가 열려도 같은 프로젝트 히스토리를 바라봐야 한다.
         std::vector<Command> m_UndoStack;
         std::vector<Command> m_RedoStack;
+        bool m_RecoveryRequired = false;
+        std::function<bool(const MaterialBindingChange&, bool)> m_OnMaterialBindingChanged;
         static constexpr size_t s_MaxCommands = 100;
     };
 }

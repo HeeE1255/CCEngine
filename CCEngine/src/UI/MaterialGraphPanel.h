@@ -17,6 +17,29 @@ namespace CCEngine::UI
 
         bool LoadGraph(const std::filesystem::path& graphPath);
         bool SaveGraph();
+        std::string GetImageReferenceAuditDocument() const
+        {
+            nlohmann::json references = nlohmann::json::array();
+            size_t bytes = 0;
+            const auto append = [&](const VisualShaderAsset& graph)
+            {
+                bytes += graph.Name.size();
+                if (bytes > 8u * 1024u * 1024u) throw std::runtime_error("Graph history audit budget exceeded");
+                references.push_back(graph.Name);
+                // 현재 그래프의 문자열 필드는 이름뿐이다. 향후 파일/GUID 필드를 추가하면 이 수집기도 함께 확장한다.
+                for (const auto& node : graph.Nodes)
+                {
+                    bytes += node.Name.size();
+                    if (bytes > 8u * 1024u * 1024u) throw std::runtime_error("Graph history audit budget exceeded");
+                    references.push_back(node.Name);
+                }
+            };
+            append(m_Graph);
+            if (m_HasDragStartGraph) append(m_DragStartGraph);
+            for (const auto& record : m_UndoStack) { append(record.Before); append(record.After); }
+            for (const auto& record : m_RedoStack) { append(record.Before); append(record.After); }
+            return references.dump();
+        }
         void SetGraphSavedCallback(std::function<void(const std::filesystem::path&)> callback) { m_OnGraphSaved = std::move(callback); }
 
         virtual void OnUpdate(float deltaTime) override;

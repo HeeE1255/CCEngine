@@ -1,6 +1,8 @@
 #pragma once
 #include "Mesh.h"
 #include <cstddef>
+#include <algorithm>
+#include <cmath>
 
 namespace CCEngine
 {
@@ -12,6 +14,28 @@ namespace CCEngine
     Mesh::Mesh(const std::vector<Vertex3D>& vertices, const std::vector<uint32_t>& indices)
         : m_Vertices(vertices), m_Indices(indices)
     {
+        m_AnimationBoundsValid = !vertices.empty();
+        if (!vertices.empty()) m_BoundsMin = m_BoundsMax = vertices.front().Position;
+        // 정적 경계와 사용하는 본 목록은 생성 시 한 번만 구한다. 매 프레임 정점 전체를 순회하지 않는다.
+        for (const auto& vertex : vertices)
+        {
+            const auto& p = vertex.Position;
+            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) m_AnimationBoundsValid = false;
+            m_BoundsMin = { (std::min)(m_BoundsMin.x, p.x), (std::min)(m_BoundsMin.y, p.y), (std::min)(m_BoundsMin.z, p.z) };
+            m_BoundsMax = { (std::max)(m_BoundsMax.x, p.x), (std::max)(m_BoundsMax.y, p.y), (std::max)(m_BoundsMax.z, p.z) };
+            float total = 0;
+            for (int i = 0; i < 4; ++i)
+            {
+                float weight = vertex.Weights[i];
+                if (!std::isfinite(weight) || weight < 0) m_AnimationBoundsValid = false;
+                if (weight <= 0) continue;
+                if (vertex.BoneIDs[i] < 0) { m_AnimationBoundsValid = false; continue; }
+                total += weight;
+                if (std::find(m_BoundsBoneIDs.begin(), m_BoundsBoneIDs.end(), vertex.BoneIDs[i]) == m_BoundsBoneIDs.end())
+                    m_BoundsBoneIDs.push_back(vertex.BoneIDs[i]);
+            }
+            if (total > 0 && std::abs(total - 1.0f) > 1e-4f) m_AnimationBoundsValid = false;
+        }
         // Animator가 붙어 있어도 모든 메시가 스킨드 메시는 아니다.
         // 생성 시 한 번만 본 가중치를 확인해 두면 렌더 루프에서 정점 배열을 매번 훑지 않아도 된다.
         for (const Vertex3D& vertex : vertices)

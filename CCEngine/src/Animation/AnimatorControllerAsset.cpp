@@ -269,9 +269,20 @@ namespace CCEngine
         if (path.empty())
             return false;
 
+        const auto serialized = SerializeToString(animator, path.stem().string());
+        std::ofstream file(path);
+        if (!file.is_open()) return false;
+        file << serialized;
+        file.flush();
+        return static_cast<bool>(file);
+    }
+
+    std::string AnimatorControllerAsset::SerializeToString(const AnimatorComponent& animator, const std::string& name)
+    {
+        // 저장과 메모리 참조 검사가 같은 필드를 사용해야 Undo에만 남은 경로가 검사에서 빠지지 않는다.
         nlohmann::json data;
         data["Version"] = 2;
-        data["Name"] = path.stem().string();
+        data["Name"] = name;
         data["SourceGuid"] = animator.SourceAssetGuid;
         data["SourcePath"] = animator.SourcePath;
         data["SelectedClipIndex"] = animator.SelectedClipIndex;
@@ -337,11 +348,7 @@ namespace CCEngine
         for (const auto& transition : animator.Transitions)
             data["Transitions"].push_back(TransitionToJson(transition));
 
-        std::ofstream file(path);
-        if (!file.is_open())
-            return false;
-        file << data.dump(4);
-        return true;
+        return data.dump(4);
     }
 
     bool AnimatorControllerAsset::LoadFromFile(const std::filesystem::path& path, AnimatorComponent& animator)

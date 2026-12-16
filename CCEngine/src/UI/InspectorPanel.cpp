@@ -2194,6 +2194,12 @@ namespace CCEngine
                 return false;
             }
 
+            if (m_SelectedEntity.HasComponent<ScriptComponent>())
+            {
+                ConsoleLog::Warning("This object already has a C# script. Remove or change that component first.");
+                return false;
+            }
+
             const auto scriptsDirectory = std::filesystem::current_path() / "assets" / "Scripts" / "Game";
             std::error_code ec;
             std::filesystem::create_directories(scriptsDirectory, ec);
@@ -2210,38 +2216,55 @@ namespace CCEngine
             if (filepath.empty())
                 return false;
 
-            std::filesystem::path scriptPath = std::filesystem::absolute(filepath).lexically_normal();
+            std::filesystem::path scriptPath(filepath);
+            if (scriptPath.extension().empty())
+                scriptPath.replace_extension(".cs");
+            std::string extension = scriptPath.extension().string();
+            std::transform(extension.begin(), extension.end(), extension.begin(),
+                [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (extension != ".cs")
+            {
+                ConsoleLog::Error("C# scripts must use the .cs extension.");
+                return false;
+            }
+            scriptPath.replace_extension(".cs");
+            scriptPath = std::filesystem::weakly_canonical(scriptPath, ec);
+            if (ec)
+            {
+                ConsoleLog::Error("Failed to resolve the script path.");
+                return false;
+            }
             std::filesystem::path assetsRoot = std::filesystem::absolute(
                 std::filesystem::current_path() / "assets").lexically_normal();
-            std::filesystem::path relative = std::filesystem::relative(scriptPath, assetsRoot, ec);
+            // 빌드 스크립트가 수집하는 Game 폴더 안에서만 생성한다. 심볼릭 링크도 해석한 뒤 검사한다.
+            std::filesystem::path relative = std::filesystem::relative(scriptPath, scriptsDirectory, ec);
             if (ec || relative.empty() || relative.begin()->string() == "..")
             {
-                ConsoleLog::Error("C# scripts must be saved inside the project assets folder.");
+                ConsoleLog::Error("C# scripts must be saved inside assets/Scripts/Game (or its subfolders).");
                 return false;
             }
 
             std::string className = scriptPath.stem().string();
-            className.erase(
-                std::remove_if(className.begin(), className.end(),
-                    [](unsigned char c) { return !std::isalnum(c) && c != '_'; }),
-                className.end());
-            if (className.empty())
-                className = "NewScript";
-            if (std::isdigit(static_cast<unsigned char>(className.front())))
-                className.insert(className.begin(), '_');
-
-            std::ofstream output(scriptPath, std::ios::trunc);
-            if (!output.is_open())
+            if (!std::regex_match(className, std::regex("[A-Za-z_][A-Za-z0-9_]*")))
             {
-                ConsoleLog::Error("Failed to create C# script: " + scriptPath.string());
+                ConsoleLog::Error("Use a C# filename starting with an ASCII letter or underscore, followed by letters, digits or underscores.");
                 return false;
             }
+            ScriptMetadata::Refresh();
+            const auto classes = ScriptMetadata::GetClassNames();
+            if (std::find(classes.begin(), classes.end(), "Game." + className) != classes.end())
+            {
+                ConsoleLog::Error("Script type already exists: Game." + className + ". Use Attach Existing Script instead.");
+                return false;
+            }
+
+            std::ostringstream output;
 
             output <<
                 "using CCEngine;\n\n"
                 "namespace Game\n"
                 "{\n"
-                "    public sealed class " << className << " : GameScript\n"
+                "    public sealed class @" << className << " : GameScript\n"
                 "    {\n"
                 "        // [Range(0.0f, 10.0f)]처럼 붙이면 인스펙터 표시 방식이 바뀝니다.\n"
                 "        public float Speed = 1.0f;\n\n"
@@ -2267,7 +2290,26 @@ namespace CCEngine
                 "        }\n"
                 "    }\n"
                 "}\n";
-            output.close();
+            const std::string source = output.str();
+            // 존재 확인 후 일반 쓰기를 열면 그 사이 생긴 파일을 덮어쓸 수 있다. 생성 자체를 배타적으로 수행한다.
+            HANDLE file = CreateFileW(scriptPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file == INVALID_HANDLE_VALUE)
+            {
+                ConsoleLog::Error("Cannot create script without overwriting an existing file: " + scriptPath.string()
+                    + " (Windows error " + std::to_string(GetLastError()) + ")");
+                return false;
+            }
+            DWORD written = 0;
+            bool saved = WriteFile(file, source.data(), static_cast<DWORD>(source.size()), &written, nullptr)
+                && written == source.size() && FlushFileBuffers(file);
+            saved = CloseHandle(file) && saved;
+            if (!saved)
+            {
+                // CREATE_NEW로 이번 호출이 만든 파일만 정리한다. 기존 사용자 파일은 열지도 않았다.
+                std::filesystem::remove(scriptPath, ec);
+                ConsoleLog::Error("Failed to save the complete C# script. No component was attached: " + scriptPath.string());
+                return false;
+            }
 
             BeginStructureChange("Add C# Script");
             m_SelectedEntity.GetScene()->AddScriptComponent(m_SelectedEntity, "Game." + className, true);
@@ -2284,6 +2326,13 @@ namespace CCEngine
             if (!m_SelectedEntity || m_SelectedEntity.HasComponent<ScriptComponent>())
                 return;
 
+            ScriptMetadata::Refresh();
+            if (className.empty() || !ScriptMetadata::FindClass(className))
+            {
+                ConsoleLog::Error("Cannot attach an unknown C# type. Compile the script first: " + className);
+                return;
+            }
+
             Scene* scene = m_SelectedEntity.GetScene();
             const bool editMode = scene && scene->GetState() == SceneState::Edit;
 
@@ -2298,7 +2347,7 @@ namespace CCEngine
                 CommitStructureChange();
 
             m_AddComponentMenu->SetVisible(false);
-            ScriptCompiler::RequestCompile();
+            // 이미 컴파일된 타입의 연결은 소스를 바꾸지 않는다. Play 중 DLL을 다시 쓰지 않는다.
             ConsoleLog::Info("C# script attached: " + className);
             RequestRebuild();
         }

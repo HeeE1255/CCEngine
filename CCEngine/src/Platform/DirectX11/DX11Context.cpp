@@ -36,11 +36,30 @@ namespace CCEngine
 
     RendererAPI* DX11Context::GetCommands() { return m_Commands.get(); }
 
+    HRESULT DX11Context::CreateBackBufferTargets()
+    {
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> color, depth;
+        HRESULT hr = m_SwapChain->GetBuffer(0, IID_PPV_ARGS(color.GetAddressOf()));
+        if (FAILED(hr)) return hr;
+        // 독립 실행 창은 에디터의 프레임버퍼를 거치지 않는다. 깊이 버퍼가 없으면
+        // 카메라와의 거리 대신 그린 순서에 따라 바닥이 앞쪽 물체를 덮는다.
+        D3D11_TEXTURE2D_DESC desc{};
+        color->GetDesc(&desc);
+        desc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+        desc.MiscFlags = 0;
+        hr = GetDevice()->CreateTexture2D(&desc, nullptr, depth.GetAddressOf());
+        if (FAILED(hr)) return hr;
+        hr = GetDevice()->CreateDepthStencilView(depth.Get(), nullptr, m_BackDepth.ReleaseAndGetAddressOf());
+        if (FAILED(hr)) return hr;
+        return GetDevice()->CreateRenderTargetView(color.Get(), nullptr, &m_RenderTargetView);
+    }
+
 	void DX11Context::BindBackBuffer()
 	{
 		if (!m_RenderTargetView)
 			throw std::runtime_error("DirectX11 backbuffer is unavailable after resize.");
-		GetDeviceContext()->OMSetRenderTargets(1, &m_RenderTargetView, nullptr);
+		GetDeviceContext()->OMSetRenderTargets(1, &m_RenderTargetView, m_BackDepth.Get());
 
 		if (m_hWnd) // m_WindowHandle은 DX11Context가 가지고 있는 HWND 변수입니다.
 		{
@@ -104,10 +123,7 @@ namespace CCEngine
 
 		RequireDX11(hr, "CreateSwapChain");
 
-		// 4. 렌더 타겟 뷰(RTV) 생성 (기존 로직과 동일)
-		Microsoft::WRL::ComPtr<ID3D11Texture2D> backBuffer;
-		RequireDX11(m_SwapChain->GetBuffer(0, IID_PPV_ARGS(backBuffer.GetAddressOf())), "Get swapchain buffer");
-		RequireDX11(GetDevice()->CreateRenderTargetView(backBuffer.Get(), nullptr, &m_RenderTargetView), "Create backbuffer view");
+		RequireDX11(CreateBackBufferTargets(), "Create backbuffer color and depth views");
 
 		m_Commands = std::make_unique<DX11RendererAPI>(*this);
 		MakeCurrent();
@@ -125,7 +141,8 @@ namespace CCEngine
 	{
 		float clearColor[4] = { r, g, b, a };
 		// 공유된 DeviceContext를 사용하되, 타겟은 자신의 RTV로 설정
-		GetDeviceContext()->OMSetRenderTargets(1, &m_RenderTargetView, nullptr);
+		BindBackBuffer();
+		GetDeviceContext()->ClearDepthStencilView(m_BackDepth.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
 		GetDeviceContext()->ClearRenderTargetView(m_RenderTargetView, clearColor);
 	}
 
@@ -142,6 +159,7 @@ namespace CCEngine
         bool replace[count]{};
         auto* immediate = GetDeviceContext();
         immediate->OMGetRenderTargets(count, views, depth.GetAddressOf());
+        const bool replaceDepth = m_BackDepth && depth.Get() == m_BackDepth.Get();
         for (UINT i = 0; i < count; ++i)
         {
             replace[i] = m_RenderTargetView && views[i] == m_RenderTargetView;
@@ -159,14 +177,12 @@ namespace CCEngine
 
         const HRESULT resized = m_SwapChain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0);
         // Resize 실패 시에도 기존 backbuffer에서 RTV를 복구한다.
-        Microsoft::WRL::ComPtr<ID3D11Texture2D> buffer;
-        HRESULT restored = m_SwapChain->GetBuffer(0, IID_PPV_ARGS(buffer.GetAddressOf()));
-        if (SUCCEEDED(restored))
-            restored = GetDevice()->CreateRenderTargetView(buffer.Get(), nullptr, &m_RenderTargetView);
+        m_BackDepth.Reset();
+        const HRESULT restored = CreateBackBufferTargets();
 
         for (UINT i = 0; i < count; ++i)
             views[i] = replace[i] ? m_RenderTargetView : saved[i].Get();
-        immediate->OMSetRenderTargets(count, views, depth.Get());
+        immediate->OMSetRenderTargets(count, views, replaceDepth ? m_BackDepth.Get() : depth.Get());
         // Win32 메시지 콜백 밖으로 예외를 넘기지 않는다. 복구 실패는 다음 프레임에서 처리한다.
         if (FAILED(resized) || FAILED(restored))
             std::cerr << "DX11 resize failed: " << resized << ", target restore: " << restored << std::endl;

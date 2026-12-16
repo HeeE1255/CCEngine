@@ -5,6 +5,7 @@
 #include "UI/Widget.h"
 #include "Events/MouseEvent.h"
 #include "Events/KeyEvent.h"
+#include "Core/GameKeyboardInput.h"
 #include <iostream>
 #include <shellapi.h>
 #include <windows.h>
@@ -56,6 +57,15 @@ namespace CCEngine
 	{
 		WindowsWindow* window = reinterpret_cast<WindowsWindow*>(GetWindowLongPtr(hWnd, GWLP_USERDATA));
 
+        // 겹친 패널을 클릭해도 이전 Game View의 좌표 안일 수 있다. 클릭 수신 위젯이
+        // 포커스를 다시 얻도록 비워 두면 게임 입력이 Inspector/메뉴에 함께 전달되지 않는다.
+        if ((message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN || message == WM_MBUTTONDOWN
+            || message == WM_NCLBUTTONDOWN || message == WM_NCRBUTTONDOWN)
+            && GameKeyboardInput::AcceptsInput())
+            UI::Widget::ClearKeyboardFocus();
+        if (message == WM_NCDESTROY)
+            GameKeyboardInput::OnFocusLost(hWnd);
+
 		switch (message)
 		{
 		case WM_GETMINMAXINFO:
@@ -80,6 +90,18 @@ namespace CCEngine
 			ActivateWindowInput(window);
 			return DefWindowProc(hWnd, message, wParam, lParam);
 		}
+		case WM_KILLFOCUS:
+			if (GameKeyboardInput::OnFocusLost(hWnd))
+				UI::Widget::ClearKeyboardFocus();
+			s_ControlKeyDown = false;
+			s_ShiftKeyDown = false;
+			break;
+		case WM_SYSKEYDOWN:
+			GameKeyboardInput::OnKey(hWnd, (int)wParam, true, (lParam & (1LL << 30)) != 0);
+			break;
+		case WM_SYSKEYUP:
+			GameKeyboardInput::OnKey(hWnd, (int)wParam, false, false);
+			break;
 		case WM_KEYDOWN:
 		{
 			if (wParam == VK_CONTROL || wParam == VK_LCONTROL || wParam == VK_RCONTROL)
@@ -87,6 +109,9 @@ namespace CCEngine
 			if (wParam == VK_SHIFT || wParam == VK_LSHIFT || wParam == VK_RSHIFT)
 				s_ShiftKeyDown = true;
 			if (!IsWindowInputEnabled(window))
+				return 0;
+
+			if (GameKeyboardInput::OnKey(hWnd, (int)wParam, true, (lParam & (1LL << 30)) != 0))
 				return 0;
 
 			if (window && window->GetRootUI())
@@ -104,6 +129,7 @@ namespace CCEngine
 		}
 		case WM_KEYUP:
 		{
+			GameKeyboardInput::OnKey(hWnd, (int)wParam, false, false);
 			if (wParam == VK_CONTROL || wParam == VK_LCONTROL || wParam == VK_RCONTROL)
 				s_ControlKeyDown = false;
 			if (wParam == VK_SHIFT || wParam == VK_LSHIFT || wParam == VK_RSHIFT)
