@@ -1,6 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Project>
-  <!-- 백엔드를 컴파일에 포함하는 옵션이다. 검증 전 API 실행 차단을 해제하지 않는다. -->
+  <!-- 빌드 머신의 GPU가 아니라 프로젝트가 실제로 선택한 SDK를 기준으로 한다.
+       명시적인 false도 보존해야 SDK가 설치된 PC에서 최소 빌드를 재현할 수 있다. -->
+  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'CCEngine'">
+    <CCWinInclude>$(WindowsSDK_IncludePath.Split(';').GetValue(0))</CCWinInclude>
+    <CCWinLib>$(WindowsSDK_LibraryPath_x64.Split(';').GetValue(0))</CCWinLib>
+    <CCVulkanSDK Condition="'$(CCVulkanSDK)' == ''">$(VULKAN_SDK)</CCVulkanSDK>
+    <CCEnableDX12 Condition="'$(CCEnableDX12)' == '' and Exists('$(CCWinInclude)\d3d12.h') and Exists('$(CCWinLib)\d3d12.lib') and Exists('$(CCWinLib)\bcrypt.lib')">true</CCEnableDX12>
+    <CCEnableOpenGL Condition="'$(CCEnableOpenGL)' == '' and Exists('$(CCWinInclude)\GL\gl.h') and Exists('$(CCWinLib)\opengl32.lib')">true</CCEnableOpenGL>
+    <CCEnableVulkan Condition="'$(CCEnableVulkan)' == '' and '$(CCVulkanSDK)' != '' and Exists('$(CCVulkanSDK)\Include\vulkan\vulkan.h') and Exists('$(CCVulkanSDK)\Lib\vulkan-1.lib')">true</CCEnableVulkan>
+    <CCEnableDX12 Condition="'$(CCEnableDX12)' == ''">false</CCEnableDX12>
+    <CCEnableOpenGL Condition="'$(CCEnableOpenGL)' == ''">false</CCEnableOpenGL>
+    <CCEnableVulkan Condition="'$(CCEnableVulkan)' == ''">false</CCEnableVulkan>
+  </PropertyGroup>
   <ItemDefinitionGroup Condition="'$(MSBuildProjectName)' == 'CCEngine' and '$(CCEnableDX12)' == 'true'">
     <ClCompile>
       <PreprocessorDefinitions>CC_ENABLE_DX12_RHI;%(PreprocessorDefinitions)</PreprocessorDefinitions>
@@ -9,7 +21,6 @@
       <AdditionalDependencies>d3d12.lib;bcrypt.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
-  <PropertyGroup><CCVulkanSDK Condition="'$(CCVulkanSDK)' == ''">$(VULKAN_SDK)</CCVulkanSDK></PropertyGroup>
   <ItemDefinitionGroup Condition="'$(MSBuildProjectName)' == 'CCEngine' and '$(CCEnableOpenGL)' == 'true'">
     <ClCompile><PreprocessorDefinitions>CC_ENABLE_OPENGL_RHI;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
     <Link><AdditionalDependencies>opengl32.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
@@ -22,6 +33,7 @@
     <Link>
       <AdditionalLibraryDirectories>$(CCVulkanSDK)\Lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <AdditionalDependencies>vulkan-1.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <DelayLoadDLLs>vulkan-1.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
     </Link>
   </ItemDefinitionGroup>
   <Target Name="CheckCCVulkanSDK" BeforeTargets="ClCompile" Condition="'$(MSBuildProjectName)' == 'CCEngine' and '$(CCEnableVulkan)' == 'true'">

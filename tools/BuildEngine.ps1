@@ -11,13 +11,14 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-if ($EnableVulkan) {
+$useSdk = $EnableVulkan -or !$PSBoundParameters.ContainsKey('EnableVulkan')
+if ($useSdk -and ($EnableVulkan -or $PSBoundParameters.ContainsKey('VulkanSDK'))) {
     # SDK 누락은 컴파일을 시작하기 전에 알린다. DX11/12와 OpenGL만 빌드할 때는 SDK가 필요 없다.
     if ([string]::IsNullOrWhiteSpace($VulkanSDK)) {
         throw "Vulkan 빌드에는 -VulkanSDK 경로 또는 VULKAN_SDK 환경 변수가 필요합니다."
     }
     $VulkanSDK = [System.IO.Path]::GetFullPath($VulkanSDK)
-    if ($VulkanSDK.Contains(';') -or $VulkanSDK.Contains('"')) {
+    if ($VulkanSDK.IndexOfAny([char[]]';",') -ge 0) {
         throw "Vulkan SDK 경로에 MSBuild 속성 구분 문자를 사용할 수 없습니다."
     }
     foreach ($requiredFile in @('Include\vulkan\vulkan.h', 'Lib\vulkan-1.lib')) {
@@ -66,26 +67,47 @@ function Find-MSBuild {
 
 $msbuild = Find-MSBuild
 $version = (& $msbuild -version -nologo | Select-Object -Last 1).Trim()
+$properties = @("/p:Configuration=$Configuration", "/p:Platform=$Platform", "/p:PreferredToolArchitecture=x64")
+foreach ($option in 'EnableDX12','EnableOpenGL','EnableVulkan') {
+    if ($PSBoundParameters.ContainsKey($option)) {
+        $properties += "/p:CC$option=$(([bool]$PSBoundParameters[$option]).ToString().ToLowerInvariant())"
+    }
+}
+if ($useSdk -and $PSBoundParameters.ContainsKey('VulkanSDK')) {
+    $properties += "/p:CCVulkanSDK=$VulkanSDK"
+}
+# IDE와 CLI가 같은 판정을 쓰도록 Directory.Build.targets의 평가 결과를 읽는다.
+$evaluation = & $msbuild (Join-Path $repoRoot 'CCEngine/CCEngine.vcxproj') @properties '/getProperty:CCEnableDX12,CCEnableOpenGL,CCEnableVulkan,CCVulkanSDK'
+if ($LASTEXITCODE) { throw "RHI SDK detection failed (MSBuild 17.8+ required): $evaluation" }
+$rhi = (($evaluation -join "`n") | ConvertFrom-Json).Properties
+$dx12 = [bool]::Parse($rhi.CCEnableDX12)
+$gl = [bool]::Parse($rhi.CCEnableOpenGL)
+$vk = [bool]::Parse($rhi.CCEnableVulkan)
+Write-Host "[RHI] DirectX11=True DirectX12=$dx12 OpenGL=$gl Vulkan=$vk"
+foreach ($api in 'DX12','OpenGL','Vulkan') {
+    if ($rhi."CCEnable$api" -eq 'false') {
+        $reason = if ($PSBoundParameters.ContainsKey("Enable$api")) { 'disabled by option' }
+                  elseif ($api -eq 'Vulkan') { 'VULKAN_SDK missing or incomplete' }
+                  else { 'Windows SDK headers or x64 libraries missing' }
+        Write-Host "[RHI] $api skipped: $reason"
+    }
+}
 $toolchainReport = [ordered]@{
     TimestampUtc = [DateTime]::UtcNow.ToString("o")
     MSBuild = $msbuild
     MSBuildVersion = $version
     Configuration = $Configuration
     Platform = $Platform
-    EnableDX12 = [bool]$EnableDX12
-    EnableOpenGL = [bool]$EnableOpenGL
-    EnableVulkan = [bool]$EnableVulkan
-    VulkanSDK = if ($EnableVulkan) { $VulkanSDK } else { $null }
+    EnableDX12 = $dx12
+    EnableOpenGL = $gl
+    EnableVulkan = $vk
+    VulkanSDK = if ($vk) { $rhi.CCVulkanSDK } else { $null }
     ProcessArchitecture = [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()
 }
 $toolchainReport | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $reportRoot "toolchain-$Configuration.json") -Encoding UTF8
 
 $target = if ($Clean) { "Rebuild" } else { "Build" }
-$buildArguments = @($solution, "/t:$target", "/p:Configuration=$Configuration", "/p:Platform=$Platform",
-    "/p:PreferredToolArchitecture=x64", "/p:CCEnableDX12=$($EnableDX12.IsPresent.ToString().ToLowerInvariant())",
-    "/p:CCEnableOpenGL=$($EnableOpenGL.IsPresent.ToString().ToLowerInvariant())",
-    "/p:CCEnableVulkan=$($EnableVulkan.IsPresent.ToString().ToLowerInvariant())", "/m:1", "/v:minimal")
-if ($EnableVulkan) { $buildArguments += "/p:CCVulkanSDK=$VulkanSDK" }
+$buildArguments = @($solution, "/t:$target", "/m:1", "/v:minimal") + $properties
 & $msbuild @buildArguments
 if ($LASTEXITCODE -ne 0) {
     throw "CCEngine $Configuration $Platform 빌드 실패: exit $LASTEXITCODE"

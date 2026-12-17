@@ -9,6 +9,11 @@ namespace CCEngine
 {
     VulkanDevice::VulkanDevice()
     {
+        // 드라이버가 없는 PC에서도 다른 API와 오프라인 빌드 도구는 실행돼야 한다.
+        // 첫 지연 로드 전에 시스템 로더를 확인해 누락 시 일반 초기화 오류로 반환한다.
+        static const HMODULE loader = LoadLibraryExW(L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!loader || !GetProcAddress(loader, "vkCreateInstance"))
+            throw std::runtime_error("Vulkan loader unavailable. Install a Vulkan driver or start with -dx11.");
         VkApplicationInfo application{ VK_STRUCTURE_TYPE_APPLICATION_INFO };
         application.pApplicationName = "CCEngine"; application.apiVersion = VK_API_VERSION_1_1;
         const char* extensions[] = { VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME };

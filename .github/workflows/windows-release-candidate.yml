@@ -17,6 +17,26 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Prepare Vulkan SDK and shader compilers
+        shell: pwsh
+        run: |
+          $version = '1.4.363.0'
+          $sdk = Join-Path $env:RUNNER_TEMP "VulkanSDK/$version"
+          $installer = Join-Path $env:RUNNER_TEMP 'vulkan-sdk.exe'
+          Invoke-WebRequest "https://sdk.lunarg.com/sdk/download/$version/windows/vulkansdk-windows-X64-$version.exe" -OutFile $installer -TimeoutSec 300
+          if ((Get-FileHash $installer).Hash -ne '94a82d378f7a5e3e54c9db7d2fb7016af136e14ac0a18dbf0f2f67a36352d141') {
+            throw 'Unexpected Vulkan SDK installer digest'
+          }
+          $install = Start-Process $installer -ArgumentList "--root `"$sdk`" --accept-licenses --default-answer --confirm-command install" -Wait -PassThru
+          if ($install.ExitCode) { throw "SDK installation failed: $($install.ExitCode)" }
+          foreach ($tool in 'dxc.exe','dxcompiler.dll','spirv-cross.exe') {
+            if (!(Test-Path "$sdk/Bin/$tool" -PathType Leaf)) { throw "Missing $tool" }
+          }
+          "VULKAN_SDK=$sdk" >> $env:GITHUB_ENV
 
       - name: Check out Assimp 6.0.4
         uses: actions/checkout@v4
@@ -48,6 +68,9 @@ jobs:
         run: |
           ./tools/BuildEngine.ps1 -Configuration Release -Clean
           $toolchain = Get-Content local/build-reports/toolchain-Release.json -Raw | ConvertFrom-Json
+          foreach ($flag in 'EnableDX12','EnableOpenGL','EnableVulkan') {
+            if ($toolchain.$flag -ne $true) { throw "Auto-detection failed: $flag" }
+          }
           $vs = Resolve-Path (Join-Path (Split-Path $toolchain.MSBuild) '../../../..')
           $crt = Get-ChildItem "$vs/VC/Redist/MSVC" -Directory |
             Where-Object { Test-Path "$($_.FullName)/x64/Microsoft.VC143.CRT/msvcp140.dll" } |
@@ -55,20 +78,28 @@ jobs:
           if (!$crt) { throw 'Missing Visual C++ x64 redistributable' }
           "VCToolsRedistDir=$($crt.FullName)" >> $env:GITHUB_ENV
 
-      - name: Build and verify AlphaMinimal (package only, no GPU verdict)
-        shell: pwsh
-        run: ./tools/BuildAlphaCandidate.ps1 -SkipPlayerFrame
-
-      - name: Record verified package and manifest digests
+      - name: Verify all four AlphaMinimal packages (no GPU verdict)
         shell: pwsh
         run: |
-          $root = 'outputs/Alpha/DirectX11'
-          $zip = Get-Item "$root/packages/*.zip" -ErrorAction Stop
-          $manifest = Get-FileHash "$root/Player/BuildManifest.json" -ErrorAction Stop
-          $unpacked = Get-FileHash "$root/이동 검증/Alpha Player/BuildManifest.json" -ErrorAction Stop
-          if ($manifest.Hash -ne $unpacked.Hash) { throw 'Packaged manifest mismatch' }
-          @("Commit $env:GITHUB_SHA", "ZIP $((Get-FileHash $zip.FullName).Hash)", "Manifest $($manifest.Hash)") |
-            Tee-Object -FilePath digests.txt | Add-Content $env:GITHUB_STEP_SUMMARY
+          $python = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
+          $digests = @("Commit $env:GITHUB_SHA")
+          $failed = @()
+          foreach ($api in 'DirectX11','DirectX12','OpenGL','Vulkan') {
+            try {
+              ./tools/BuildAlphaCandidate.ps1 -GraphicsAPI $api -PythonExecutable $python -SkipPlayerFrame
+              $root = "outputs/Alpha/$api"
+              $zip = Get-Item "$root/packages/*.zip" -ErrorAction Stop
+              $manifest = Get-FileHash "$root/Player/BuildManifest.json" -ErrorAction Stop
+              $unpacked = Get-FileHash "$root/이동 검증/Alpha Player/BuildManifest.json" -ErrorAction Stop
+              if ($manifest.Hash -ne $unpacked.Hash) { throw 'Packaged manifest mismatch' }
+              $digests += "$api ZIP $((Get-FileHash $zip.FullName).Hash) Manifest $($manifest.Hash)"
+            } catch {
+              $failed += $api
+              Write-Host "::error title=$api package failed::$($_.Exception.Message)"
+            }
+          }
+          $digests | Tee-Object -FilePath digests.txt | Add-Content $env:GITHUB_STEP_SUMMARY
+          if ($failed.Count) { throw "Package verification failed: $failed" }
 
       - uses: actions/upload-artifact@v4
         with:
